@@ -34,16 +34,26 @@ function pruneScreenshots() {
     }
 }
 
-const sendTelegramNotification = async (message) => {
-    const client = bot();
+const sendTelegramNotification = async (message) => sendTelegramMessage(target.chatId, message);
+
+// A reply to a command, to the chat it came from (an Account's chat, see commands.js).
+const sendTelegramMessage = async (chatId, message) => {
+    const client = target.token && chatId ? new TelegramBot(target.token, {polling: false}) : null;
     if (!client) {
         logStep(`Telegram not configured, not sent: ${message}`);
         return;
     }
-    await client.sendMessage(target.chatId, message)
+    await client.sendMessage(chatId, message)
         .then(() => console.log('Notification sent!'))
         .catch((err) => console.error('Error sending notification:', err));
 };
+
+// Long polling for commands (telegram-poller.js); null without a token.
+function createUpdatesClient() {
+    if (!target.token) return null;
+    const client = new TelegramBot(target.token, {polling: false});
+    return form => client.getUpdates(form);
+}
 
 const sendTelegramScreenshot = async (page, fileName) => {
     try {
@@ -117,6 +127,8 @@ const sendTelegramScreenshotSecure = async (page, fileName) => {
 module.exports = {
     configureNotifier,
     sendTelegramNotification,
+    sendTelegramMessage,
+    createUpdatesClient,
     sendTelegramScreenshot,
     sendTelegramScreenshotSecure
 }

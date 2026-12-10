@@ -41,6 +41,39 @@ test('normalizeRanges sorts, merges overlapping and touching ranges and prunes e
     ]);
 });
 
+test('addExclusions merges with what is there and reports dates that had passed', () => {
+    const {rules: next, past} = rules.addExclusions(withExcluded('2030-02-01..2030-02-10'),
+        rules.parseDateList('2030-02-05..2030-02-20,2029-12-01'), TODAY);
+    assert.deepEqual(next.excludedDates, [{from: '2030-02-01', to: '2030-02-20'}]);
+    assert.deepEqual(past, [{from: '2029-12-01', to: '2029-12-01'}]);
+});
+
+test('removeExclusions splits a range, removes whole ones and says when nothing matched', () => {
+    const start = withExcluded('2030-02-01..2030-02-10,2030-03-01');
+    const split = rules.removeExclusions(start, rules.parseDateList('2030-02-04..2030-02-05'), TODAY);
+    assert.equal(split.removed, true);
+    assert.deepEqual(split.rules.excludedDates, [
+        {from: '2030-02-01', to: '2030-02-03'},
+        {from: '2030-02-06', to: '2030-02-10'},
+        {from: '2030-03-01', to: '2030-03-01'},
+    ]);
+    const edges = rules.removeExclusions(start, rules.parseDateList('2030-01-20..2030-02-01,2030-02-10,2030-03-01'), TODAY);
+    assert.deepEqual(edges.rules.excludedDates, [{from: '2030-02-02', to: '2030-02-09'}]);
+    const none = rules.removeExclusions(start, rules.parseDateList('2030-04-01'), TODAY);
+    assert.equal(none.removed, false);
+    assert.deepEqual(none.rules.excludedDates, start.excludedDates);
+});
+
+test('/before and /mindays arguments', () => {
+    assert.equal(rules.parseBefore('2030-06-01', TODAY), '2030-06-01');
+    assert.equal(rules.parseBefore('NONE', TODAY), null);
+    assert.throws(() => rules.parseBefore('2030-01-15', TODAY), /not after today/);
+    assert.throws(() => rules.parseBefore('June', TODAY), rules.RuleArgError);
+    assert.equal(rules.parseMinDays('0'), 0);
+    assert.equal(rules.parseMinDays('60'), 60);
+    for (const bad of ['61', '-1', '2.5', 'two', '']) assert.throws(() => rules.parseMinDays(bad), rules.RuleArgError, bad);
+});
+
 test('a missing file gives the defaults; a written file reads back; the write leaves no temp file', t => {
     const file = tempFile(t);
     assert.deepEqual(rules.readDateRules(file), {rules: rules.defaultRules(), exists: false});
@@ -92,4 +125,29 @@ test('rulesFromLegacy copies the old config.env values, with defaults for what i
     assert.throws(() => rules.rulesFromLegacy({NOTIFY_ON_DATE_BEFORE: 'soon'}, TODAY), /NOTIFY_ON_DATE_BEFORE/);
     assert.throws(() => rules.rulesFromLegacy({EARLIEST_DATE_SHIFT: 'two'}, TODAY), /EARLIEST_DATE_SHIFT/);
     assert.throws(() => rules.rulesFromLegacy({EXCLUDED_DATES: 'monday'}, TODAY), /EXCLUDED_DATES/);
+});
+
+test('describeRules and summarizeRules', () => {
+    const current = {...withExcluded('2030-02-01..2030-02-03,2030-03-01'), notifyBefore: '2030-06-01', earliestDateShift: 1,
+        updatedAt: '2030-01-15T10:00:00.000Z', updatedBy: '@alex'};
+    assert.equal(rules.describeRules(current), [
+        'Date rules:',
+        'Excluded dates: 2030-02-01..2030-02-03, 2030-03-01',
+        'Latest date (/before): before 2030-06-01',
+        'Min days from today (/mindays): 1',
+        'Changed 2030-01-15 10:00 UTC by @alex',
+    ].join('\n'));
+    assert.equal(rules.summarizeRules(current), 'Date rules: 2 excluded ranges (2030-02-01..2030-02-03, 2030-03-01), before 2030-06-01, min 1 day out');
+    assert.equal(rules.summarizeRules(rules.defaultRules()), 'Date rules: no excluded dates, before any date, min 2 days out');
+    assert.match(rules.describeRules(rules.defaultRules()), /Excluded dates: none\nLatest date \(\/before\): none \(only the Booked appointment limits\)\nMin days from today \(\/mindays\): 2$/);
+});
+
+test('warnings: an exclusion covering the Booked appointment, a /before date after it', () => {
+    const ranges = rules.parseDateList('2030-05-01..2030-05-10');
+    assert.match(rules.exclusionWarning(ranges, '2030-05-10'), /^Warning: this covers your Booked appointment \(2030-05-10\)\. The bot only moves the appointment earlier/);
+    assert.equal(rules.exclusionWarning(ranges, '2030-05-11'), null);
+    assert.equal(rules.exclusionWarning(ranges, null), null, 'no Booked appointment known yet');
+    assert.match(rules.beforeNote('2030-07-01', '2030-06-01'), /^Note: 2030-07-01 is after your Booked appointment \(2030-06-01\), so it has no effect/);
+    assert.equal(rules.beforeNote('2030-06-01', '2030-06-01'), null);
+    assert.equal(rules.beforeNote(null, '2030-06-01'), null);
 });

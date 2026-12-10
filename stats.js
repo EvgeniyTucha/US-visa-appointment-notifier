@@ -3,6 +3,7 @@
 const {format} = require('date-fns');
 const {NOT_CHECKS, loginStopState} = require('./failures');
 const rescheduleCap = require('./reschedule-cap');
+const {describePause} = require('./pause');
 
 const OK = new Set(['no-slots', 'rescheduled']);
 
@@ -42,8 +43,10 @@ function describeKinds(byKind) {
         .map(([kind, n]) => `${kind} ${n}`).join(', ');
 }
 
-// 'auto', 'notify-only (<reason>)', 'stopped (login)' or 'unknown' (no reading yet).
-function currentMode(records, {now, reserve, cooldownHours, configHash}) {
+// 'paused since …', 'auto', 'notify-only (<reason>)', 'stopped (login)' or 'unknown'
+// (no reading yet). pause: the Account's Pause (pause.js), or null.
+function currentMode(records, {now, reserve, cooldownHours, configHash, pause}) {
+    if (pause) return describePause(pause);
     if (loginStopState(records, configHash).stopped) return 'stopped (login)';
     const last = [...records].reverse().find(record => !NOT_CHECKS.has(record.status) && record.status !== 'error' &&
         record.remaining !== undefined);
