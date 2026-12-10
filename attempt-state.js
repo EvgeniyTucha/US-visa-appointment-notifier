@@ -4,16 +4,19 @@ const {TextDecoder} = require('node:util');
 
 // Check outcomes, plus bookkeeping entries for the Reschedule cap (see docs/adr/0001):
 // `manual-reschedule` and `released` reconcile the log with the portal count,
-// `reset` starts counting afresh for a new appointment.
+// `reset` starts counting afresh for a new appointment. `login-stop` and
+// `login-cleared` record the Login stop (failures.js).
 const STATUSES = new Set(['error', 'dry-run', 'rescheduled', 'no-slots', 'unconfirmed',
-    'manual-reschedule', 'released', 'reset']);
-const BOOKKEEPING = ['manual-reschedule', 'released', 'reset'];
+    'manual-reschedule', 'released', 'reset', 'login-stop', 'login-cleared']);
+const BOOKKEEPING = ['manual-reschedule', 'released', 'reset', 'login-stop', 'login-cleared'];
 const AVAILABILITY_STATUSES = new Set(['rescheduled', 'no-slots', 'unconfirmed']);
+// `kind`, `message` and `alerted` describe a failed Check; `configHash` a Login stop.
 // Every field is optional, so older entries stay valid.
-const EXTRA_FIELDS = ['remaining', 'bookedDate', 'alertedDate', 'earliestDate', 'candidateDate'];
+const EXTRA_FIELDS = ['remaining', 'bookedDate', 'alertedDate', 'earliestDate', 'candidateDate',
+    'kind', 'message', 'alerted', 'configHash'];
 const COOLDOWN_MS = 30 * 60 * 1000;
 
-// The caller passes the path (config ATTEMPT_LOG); there is no default.
+// The log lives in the Account folder (docs/adr/0003); there is no default path.
 function logPath(options) {
     if (!options.path) throw new TypeError('The attempt log path is required');
     return options.path;
@@ -55,7 +58,9 @@ function readRecords(options = {}) {
             !STATUSES.has(record.status) || typeof record.timestamp !== 'string' ||
             !isNullable(record.remaining, 'number') || !isNullable(record.bookedDate, 'string') ||
             !isNullable(record.alertedDate, 'string') || !isNullable(record.earliestDate, 'string') ||
-            !isNullable(record.candidateDate, 'string')) {
+            !isNullable(record.candidateDate, 'string') || !isNullable(record.kind, 'string') ||
+            !isNullable(record.message, 'string') || !isNullable(record.alerted, 'boolean') ||
+            !isNullable(record.configHash, 'string')) {
             throw new Error('Invalid attempt record');
         }
         const date = new Date(record.timestamp);

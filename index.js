@@ -8,12 +8,13 @@ const {execSync} = require('child_process');
 
 const {delay, logStep, debug} = require('./utils');
 const {configureNotifier, sendTelegramNotification, sendTelegramScreenshot, sendTelegramScreenshotSecure} = require('./notifier');
-const {getClosestDates, logAnalyzer} = require('./cronJob');
-const {isWithinOperatingHours, parseBookedDate} = require('./time');
+const {isWithinOperatingHours, lastWindow, parseBookedDate} = require('./time');
 const attemptState = require('./attempt-state');
 const rescheduleCap = require('./reschedule-cap');
 const config = require('./config');
 const dataFolder = require('./data-folder');
+const failures = require('./failures');
+const stats = require('./stats');
 const {selectCandidateDate, describeSelection, describeSkipped} = require('./date-selection');
 const dateRulesFile = require('./date-rules');
 
@@ -27,7 +28,6 @@ let siteInfo;
 let loginCred;
 let reserve;
 let cooldownHours;
-let maxTries;
 // The config error last alerted about, so an invalid config.env alerts once, not every check.
 let configErrorAlerted = null;
 
@@ -45,7 +45,6 @@ async function start({env = global.process.env, appDir = __dirname} = {}) {
     // Refuse to start with a Reserve below 1: the bot must never spend the last reschedule.
     reserve = rescheduleCap.parseReserve(settings.RESERVE);
     cooldownHours = rescheduleCap.parseCooldownHours(settings.RESCHEDULE_COOLDOWN_HOURS);
-    maxTries = settings.MAX_NUMBER_OF_POLL;
     accountRef = config.findAccount(settings.DATA_DIR, env);
     applyAccount(config.loadAccount(accountRef));
     fs.mkdirSync(settings.STATE_DIR, {recursive: true});
@@ -156,6 +155,14 @@ const loginAndFetchActiveBookingDate = async (page) => {
     await signInButton.click();
 
     await page.waitForNavigation();
+    // The portal answers a rejected sign-in with the sign-in form again.
+    if (await page.$("form#sign_in_form")) {
+        const reason = await page.evaluate(() => {
+            const flash = document.querySelector('#flash_messages, .flash-messages, .alert, .error');
+            return flash ? flash.innerText.trim() : '';
+        });
+        throw new ApplicationError(`Sign-in rejected${reason ? `: ${reason}` : ''}`, 'login');
+    }
     const countryCode = siteInfo.COUNTRY_CODE;
     const scheduleId = siteInfo.SCHEDULE_ID;
     const bodyText = await page.evaluate((countryCode, scheduleId) => {
@@ -266,7 +273,7 @@ async function reschedule(page, earliestDateAvailable, appointment_time, facilit
     try {
         const {form, remaining} = await openRescheduleForm(page);
         if (guard.expectedRemaining !== undefined && remaining !== guard.expectedRemaining) {
-            throw new ApplicationError(`Remaining attempts changed from ${guard.expectedRemaining} to ${remaining} before the reschedule; not submitting`);
+            throw new ApplicationError(`Remaining attempts changed from ${guard.expectedRemaining} to ${remaining} before the reschedule; not submitting`, 'unexpected');
         }
         const read = name => form.$eval(`input[name="${name}"]`, el => el.value);
         const action = await form.evaluate(el => el.action);
@@ -297,7 +304,7 @@ async function reschedule(page, earliestDateAvailable, appointment_time, facilit
             await sendTelegramNotification(msg);
             await sendTelegramScreenshotSecure(page, `reschedule_failed_${formattedNowDate}`);
             logStep(`Response for reschedule failed ${JSON.stringify(response)}`)
-            throw new ApplicationError('Reschedule was not confirmed');
+            throw new ApplicationError('Reschedule was not confirmed', 'unexpected');
         }
     } catch (error) {
         console.error('Error during reschedule:', error);
@@ -369,18 +376,15 @@ const process = async (dryRun = false) => {
     const guard = attemptState.checkGuard(logOptions);
     if (guard.blocked) {
         logStep(`Attempt blocked: ${guard.reason}`);
-        // An unreadable log fails closed (docs/adr/0001).
-        if (guard.reason === 'invalid-log') return {...guard, stop: true};
-        return guard;
+        if (guard.reason === 'errors') return guard;
+        // An unreadable log fails closed (docs/adr/0001): checks stop until a restart.
+        const msg = failures.formatAlert({kind: 'unexpected',
+            message: `the attempt log ${logOptions.path} is invalid. Checks stopped: fix or move the file, then restart the bot.`});
+        logStep(msg);
+        await sendTelegramNotification(msg);
+        return {...guard, stop: true};
     }
-    if (!dryRun) {
-        if (maxTries-- <= 0) {
-            await sendTelegramNotification('Max retries reached. Please restart the process.');
-            console.log('Reached Max tries')
-            return {stop: true, reason: 'max-tries'};
-        }
-        logStep(`starting process with ${maxTries} tries left`);
-    }
+    if (!await loginStopAllows(logOptions)) return {status: 'login-stop'};
 
     let browser;
     let page;
@@ -390,6 +394,8 @@ const process = async (dryRun = false) => {
     const availability = {closestDate: null, closestTime: null};
     // Cap fields for this check's log entry (dry runs record none: they never count).
     const entry = {};
+    // The log as it was before this check, for the Failure streak and the Login stop.
+    let prior = [];
     const now = new Date();
     try {
         const StealthPlugin = require('puppeteer-extra-plugin-stealth');
@@ -510,8 +516,19 @@ const process = async (dryRun = false) => {
         // A POST that was sent but not confirmed counts as spent (unconfirmed) until the portal says otherwise.
         if (status !== 'rescheduled') status = posted ? 'unconfirmed' : 'error';
         console.error(err);
-        if (!err.alerted && err.name !== 'TimeoutError' && err.name !== 'ApplicationError') {
-            await sendTelegramNotification(`Huston we have a problem: ${err}`);
+        if (status === 'error') {
+            // Error kinds and live alerts: once per Failure streak.
+            const failure = failures.classify(err);
+            entry.kind = failure.kind;
+            entry.message = failure.message;
+            try { prior = attemptState.readRecords(logOptions); } catch (e) { prior = []; }
+            if (err && err.alerted) {
+                entry.alerted = true;
+            } else if (failures.shouldAlert(prior, failure.kind)) {
+                entry.alerted = true;
+                await sendTelegramNotification(failures.formatAlert(failure));
+            }
+            logStep(`Check failed (${failure.kind}): ${failure.message}`);
         }
     } finally {
         try {
@@ -521,6 +538,9 @@ const process = async (dryRun = false) => {
                     ...(status === 'no-slots' || status === 'unconfirmed' ? {availability} : {}),
                     ...entry,
                 });
+            }
+            if (status === 'error' && entry.kind === 'login' && failures.shouldStopLogin([...prior, {status, ...entry}])) {
+                await startLoginStop(logOptions, entry.message);
             }
         } finally {
             if (page) await page.close().catch(console.error);
@@ -544,28 +564,69 @@ function getAvailableTimesUrl(availableDate) {
     return siteInfo.AVAILABLE_TIMES_URL + `?date=${availableDate}&appointments[expedite]=false`
 }
 
-const IS_DRY_RUN = global.process.argv.includes('--dry-run');
 const scheduledTasks = [];
+const IS_DRY_RUN = global.process.argv.includes('--dry-run');
 
-function scheduleDailyJobs() {
-    // Daily at 00:01: the closest dates found yesterday.
-    scheduledTasks.push(cron.schedule('1 0 * * *', () => {
-        logStep('Running scheduled task for daily closest dates');
-        getClosestDates(account.paths.datesCsv).then(result => {
-            console.log(result);
-        }).catch(error => {
-            console.error("Error:", error);
-        });
-    }));
-    // Daily at 00:02: the log analyzer.
-    scheduledTasks.push(cron.schedule('2 0 * * *', () => {
-        logStep('Running scheduled task log analyzer');
-        logAnalyzer().then(result => {
-            console.log(result);
-        }).catch(error => {
-            console.error("Error:", error);
-        });
-    }));
+
+// Login stop: after repeated login failures the bot stops logging in
+// for the Account until the contents of config.env change.
+async function loginStopAllows(logOptions) {
+    const state = failures.loginStopState(attemptState.readRecords(logOptions), account.configHash);
+    if (state.stopped) {
+        logStep(`Login stop since ${state.since}: not logging in until the login in config.env changes`);
+        return false;
+    }
+    if (state.clear) {
+        attemptState.appendAttempt('login-cleared', {...logOptions, configHash: account.configHash});
+        const msg = `Account ${account.id}: the login in config.env (EMAIL, PASSWORD, COUNTRY_CODE or SCHEDULE_ID) changed, so the Login stop is cleared. Logging in again.`;
+        logStep(msg);
+        await sendTelegramNotification(msg);
+    }
+    return true;
+}
+
+async function startLoginStop(logOptions, message) {
+    attemptState.appendAttempt('login-stop', {...logOptions, configHash: account.configHash});
+    const msg = `Login stop for Account ${account.id}: login failed ${failures.LOGIN_STOP_AFTER} times in a row (${message}). ` +
+        `The bot will not log in again until the login in config.env (EMAIL, PASSWORD, COUNTRY_CODE or SCHEDULE_ID) changes, to keep the portal account from being locked.`;
+    logStep(msg);
+    await sendTelegramNotification(msg);
+}
+
+// Hourly stats and the nightly summary, built from the attempt log.
+async function sendStats(build, window) {
+    let records;
+    try {
+        records = attemptState.readRecords({path: account.paths.attemptLog});
+    } catch (err) {
+        logStep(`Stats not sent: cannot read the attempt log: ${err.message}`);
+        return null;
+    }
+    const text = build(records, {...window, reserve, cooldownHours, configHash: account.configHash});
+    logStep(text.replace(/\n/g, ' | '));
+    await sendTelegramNotification(text);
+    return text;
+}
+
+// The hour that just ended, if it was inside Operating hours (sent even with 0 Checks).
+async function sendHourlyStats(now = new Date()) {
+    const to = new Date(now);
+    to.setMinutes(0, 0, 0);
+    const from = new Date(to);
+    from.setHours(from.getHours() - 1);
+    if (!isWithinOperatingHours(settings.OPERATING_HOURS, from)) return null;
+    return sendStats(stats.hourlyStats, {from, to, now});
+}
+
+// The Operating-hours window that just ended.
+async function sendNightlySummary(now = new Date()) {
+    return sendStats(stats.nightlySummary, {...lastWindow(settings.OPERATING_HOURS, now), now});
+}
+
+function scheduleStats() {
+    const run = (name, job) => () => job().catch(err => console.error(`${name} failed:`, err));
+    scheduledTasks.push(cron.schedule('0 * * * *', run('Hourly stats', sendHourlyStats)));
+    scheduledTasks.push(cron.schedule(`5 ${settings.OPERATING_HOURS.end % 24} * * *`, run('Nightly summary', sendNightlySummary)));
 }
 
 async function main() {
@@ -583,7 +644,7 @@ async function main() {
             await process(true);
             return;
         }
-        scheduleDailyJobs();
+        scheduleStats();
         while (true) {
             try {
                 execSync('pkill -f chromium');
@@ -597,27 +658,25 @@ async function main() {
             }
             const result = await process();
             if (result && result.stop) {
-                if (result.reason === 'invalid-log') {
-                    throw new Error(`the attempt log ${account.paths.attemptLog} is invalid; fix or move it, then restart`);
-                }
-                logStep(`Stopping checks: ${result.reason}`);
-                break;
+                // The invalid-log alert was sent by the check itself.
+                for (const task of scheduledTasks) task.stop();
+                logStep('Checks stopped. Restart the bot to resume.');
+                global.process.exitCode = 1;
+                return;
             }
             logStep(`Sleeping for ${settings.NEXT_SCHEDULE_POLL_MIN} minutes`);
             await delay(settings.NEXT_SCHEDULE_POLL_MIN);
         }
     } catch (err) {
         console.error(err);
+        for (const task of scheduledTasks) task.stop();
         await sendTelegramNotification(`Huston we have a problem: ${err}. \n Script stopped`);
+        global.process.exitCode = 1;
     }
 }
 
-class ApplicationError extends Error {
-    constructor(message) {
-        super(message);
-        this.name = "ApplicationError";
-    }
-}
+// Errors whose kind is known where they are thrown; page-changed by default.
+const ApplicationError = failures.CheckError;
 
 function safeJsonParse(jsonString) {
     if (!jsonString) {
@@ -636,4 +695,4 @@ function safeJsonParse(jsonString) {
 
 if (require.main === module) main();
 
-module.exports = {start, process, reschedule};
+module.exports = {start, process, reschedule, sendHourlyStats, sendNightlySummary};
