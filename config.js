@@ -1,49 +1,179 @@
-const {th} = require("date-fns/locale");
+// Configuration: global settings from the env, and the Account config from
+// <DATA_DIR>/accounts/<account-id>/config.env (docs/adr/0003).
+//
+//   const settings = loadSettings();            // global env, validated
+//   const ref = findAccount(settings.DATA_DIR); // {id, dir}: the only Account folder
+//   const account = loadAccount(ref);           // re-read at the start of every Check
+//
+// Every function throws ConfigError with a message fit to show the human.
+const fs = require('fs');
+const path = require('path');
+const dotenv = require('dotenv');
 const {parseOperatingHours} = require('./time');
-const {parseReserve, parseCooldownHours} = require('./reschedule-cap');
-module.exports = {
-    loginCred: {
-        EMAIL: process.env.EMAIL,
-        PASSWORD: process.env.PASSWORD
-    },
 
-    siteInfo: {
-        COUNTRY_CODE: process.env.COUNTRY_CODE || 'en-ca',
-        SCHEDULE_ID: process.env.SCHEDULE_ID,
-        FACILITY_ID: process.env.FACILITY_ID,
-
-        get APPOINTMENTS_URL() {
-            return `https://ais.usvisa-info.com/${this.COUNTRY_CODE}/niv/schedule/${this.SCHEDULE_ID}/appointment`
-        },
-
-        get APPOINTMENTS_JSON_URL() {
-            return this.APPOINTMENTS_URL + `/days/${this.FACILITY_ID}.json?appointments%5Bexpedite%5D=false`
-        },
-
-        get AVAILABLE_TIMES_URL() {
-            return this.APPOINTMENTS_URL + `/times/${this.FACILITY_ID}.json`
-        },
-
-        get LOGIN_URL() {
-            return `https://ais.usvisa-info.com/${this.COUNTRY_CODE}/niv/users/sign_in`
-        },
-
-        get BASE_DATA_URL() {
-            return `https://ais.usvisa-info.com/${this.COUNTRY_CODE}/niv`
-        }
-    },
-    IS_PROD: process.env.NODE_ENV === 'prod',
-    NEXT_SCHEDULE_POLL_MIN: process.env.NEXT_SCHEDULE_POLL_MIN || 15, // default to 15 minutes
-    MAX_NUMBER_OF_POLL: process.env.MAX_NUMBER_OF_POLL || 250, // number of polls before stopping
-    NOTIFY_ON_DATE_BEFORE: process.env.NOTIFY_ON_DATE_BEFORE, // in ISO format i.e YYYY-MM-DD
-    EARLIEST_DATE_SHIFT: process.env.EARLIEST_DATE_SHIFT || 1, // default to 1 day shift
-    OPERATING_HOURS: parseOperatingHours(process.env.OPERATING_HOURS || '00-24'), // daily window for checks, default always on
-    RESERVE: parseReserve(process.env.RESERVE), // reschedule attempts the bot never spends, default 1
-    RESCHEDULE_COOLDOWN_HOURS: parseCooldownHours(process.env.RESCHEDULE_COOLDOWN_HOURS), // default 12
-    ATTEMPT_LOG: './attempt-log.jsonl', // one JSON line per check, see docs/adr/0001
-
-    telegram: {
-        NOTIFY_TG_CHAT_ID: process.env.NOTIFY_TG_CHAT_ID, // chat id to send notification
-        NOTIFY_TG_TOKEN: process.env.NOTIFY_TG_TOKEN, // tg token
+class ConfigError extends Error {
+    constructor(message) {
+        super(message);
+        this.name = 'ConfigError';
     }
 }
+
+// Keys that belong in config.env and nowhere else.
+const ACCOUNT_KEYS = ['EMAIL', 'PASSWORD', 'COUNTRY_CODE', 'SCHEDULE_ID', 'FACILITY_ID',
+    'NOTIFY_ON_DATE_BEFORE', 'EARLIEST_DATE_SHIFT', 'NOTIFY_TG_CHAT_ID'];
+
+function number(env, key, fallback) {
+    if (env[key] === undefined || env[key] === '') return fallback;
+    const value = Number(env[key]);
+    if (!Number.isFinite(value) || value <= 0) throw new ConfigError(`${key} must be a positive number, got "${env[key]}"`);
+    return value;
+}
+
+function dataPaths(dataDir) {
+    return {dataDir, accounts: path.join(dataDir, 'accounts'), state: path.join(dataDir, 'state')};
+}
+
+// Settings shared by all Accounts. RESERVE and RESCHEDULE_COOLDOWN_HOURS stay raw
+// strings: reschedule-cap.js parses and validates them. Account keys in the env
+// are ignored, never read: generic names like PASSWORD can be unrelated machine-wide variables.
+function loadSettings(env = process.env) {
+    let operatingHours;
+    try {
+        operatingHours = parseOperatingHours(env.OPERATING_HOURS || '00-24');
+    } catch (err) {
+        throw new ConfigError(err.message);
+    }
+    const dataDir = path.resolve(env.DATA_DIR || './data');
+    return {
+        IS_PROD: env.NODE_ENV === 'prod',
+        DATA_DIR: dataDir,
+        STATE_DIR: dataPaths(dataDir).state,
+        OPERATING_HOURS: operatingHours,
+        NEXT_SCHEDULE_POLL_MIN: number(env, 'NEXT_SCHEDULE_POLL_MIN', 15),
+        MAX_NUMBER_OF_POLL: number(env, 'MAX_NUMBER_OF_POLL', 250),
+        NOTIFY_TG_TOKEN: env.NOTIFY_TG_TOKEN,
+        RESERVE: env.RESERVE,
+        RESCHEDULE_COOLDOWN_HOURS: env.RESCHEDULE_COOLDOWN_HOURS,
+    };
+}
+
+// The only Account folder in <dataDir>/accounts. Hidden entries and files are ignored.
+// With none, and Account keys still in the env (the old .env layout), the error says how to move them.
+function findAccount(dataDir, env = {}) {
+    const accountsDir = dataPaths(dataDir).accounts;
+    let ids = [];
+    try {
+        ids = fs.readdirSync(accountsDir, {withFileTypes: true})
+            .filter(entry => entry.isDirectory() && !entry.name.startsWith('.'))
+            .map(entry => entry.name)
+            .sort();
+    } catch (err) {
+        if (err.code !== 'ENOENT') throw new ConfigError(`Cannot read ${accountsDir}: ${err.message}`);
+    }
+    if (ids.length === 0) {
+        const inEnv = ACCOUNT_KEYS.filter(key => env[key] !== undefined);
+        throw new ConfigError(`No Account folder in ${accountsDir}. Create ${path.join(accountsDir, '<account-id>', 'config.env')}` +
+            (inEnv.length ? ` and move ${inEnv.join(', ')} from .env into it` : '') +
+            ' (see accounts/example/config.env.example).');
+    }
+    if (ids.length > 1) {
+        throw new ConfigError(`Only one Account is supported, but ${accountsDir} has several folders: ${ids.join(', ')}.`);
+    }
+    return {id: ids[0], dir: path.join(accountsDir, ids[0])};
+}
+
+// Where one Account's files live (docs/adr/0003).
+function accountPaths(dir) {
+    return {
+        dir,
+        config: path.join(dir, 'config.env'),
+        attemptLog: path.join(dir, 'attempt-log.jsonl'),
+        datesCsv: path.join(dir, 'dates.csv'),
+        screenshots: path.join(dir, 'screenshots'),
+    };
+}
+
+function isIsoDate(value) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+    const date = new Date(value + 'T00:00:00Z');
+    return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+function siteInfoFor(countryCode, scheduleId, facilityId) {
+    return {
+        COUNTRY_CODE: countryCode,
+        SCHEDULE_ID: scheduleId,
+        FACILITY_ID: facilityId,
+        get APPOINTMENTS_URL() {
+            return `https://ais.usvisa-info.com/${this.COUNTRY_CODE}/niv/schedule/${this.SCHEDULE_ID}/appointment`;
+        },
+        get APPOINTMENTS_JSON_URL() {
+            return this.APPOINTMENTS_URL + `/days/${this.FACILITY_ID}.json?appointments%5Bexpedite%5D=false`;
+        },
+        get AVAILABLE_TIMES_URL() {
+            return this.APPOINTMENTS_URL + `/times/${this.FACILITY_ID}.json`;
+        },
+        get LOGIN_URL() {
+            return `https://ais.usvisa-info.com/${this.COUNTRY_CODE}/niv/users/sign_in`;
+        },
+        get BASE_DATA_URL() {
+            return `https://ais.usvisa-info.com/${this.COUNTRY_CODE}/niv`;
+        },
+    };
+}
+
+const VALIDATORS = {
+    EMAIL: v => v !== '' || 'must not be empty',
+    PASSWORD: v => v !== '' || 'must not be empty',
+    COUNTRY_CODE: v => /^[a-z]{2}-[a-z]{2}$/i.test(v) || 'must look like en-ca',
+    SCHEDULE_ID: v => /^\d+$/.test(v) || 'must be a number',
+    FACILITY_ID: v => /^\d+$/.test(v) || 'must be a number',
+    NOTIFY_ON_DATE_BEFORE: v => isIsoDate(v) || 'must be a date as YYYY-MM-DD',
+    EARLIEST_DATE_SHIFT: v => /^\d+$/.test(v) || 'must be a whole number of days',
+    NOTIFY_TG_CHAT_ID: v => v !== '' || 'must not be empty',
+};
+
+// Reads and validates config.env. Never reads or writes process.env.
+function loadAccount({id, dir}) {
+    const paths = accountPaths(dir);
+    const fail = message => new ConfigError(`Account ${id}: ${message}`);
+    let values;
+    try {
+        values = dotenv.parse(fs.readFileSync(paths.config));
+    } catch (err) {
+        throw fail(`cannot read ${paths.config}: ${err.message}`);
+    }
+    const unknown = Object.keys(values).filter(key => !ACCOUNT_KEYS.includes(key));
+    if (unknown.length) throw fail(`Unknown key(s) in config.env: ${unknown.join(', ')}`);
+    const missing = ACCOUNT_KEYS.filter(key => values[key] === undefined);
+    if (missing.length) throw fail(`missing key(s) in config.env: ${missing.join(', ')}`);
+    for (const key of ACCOUNT_KEYS) {
+        const verdict = VALIDATORS[key](values[key].trim());
+        if (verdict !== true) throw fail(`${key} ${verdict}, got "${key === 'PASSWORD' ? '***' : values[key]}"`);
+    }
+    const v = key => values[key].trim();
+    return {
+        id,
+        paths,
+        EMAIL: v('EMAIL'),
+        PASSWORD: values.PASSWORD,
+        COUNTRY_CODE: v('COUNTRY_CODE'),
+        SCHEDULE_ID: v('SCHEDULE_ID'),
+        FACILITY_ID: v('FACILITY_ID'),
+        NOTIFY_ON_DATE_BEFORE: v('NOTIFY_ON_DATE_BEFORE'),
+        EARLIEST_DATE_SHIFT: Number(v('EARLIEST_DATE_SHIFT')),
+        NOTIFY_TG_CHAT_ID: v('NOTIFY_TG_CHAT_ID'),
+        loginCred: {EMAIL: v('EMAIL'), PASSWORD: values.PASSWORD},
+        siteInfo: siteInfoFor(v('COUNTRY_CODE'), v('SCHEDULE_ID'), v('FACILITY_ID')),
+    };
+}
+
+module.exports = {
+    ConfigError,
+    ACCOUNT_KEYS,
+    loadSettings,
+    dataPaths,
+    findAccount,
+    accountPaths,
+    loadAccount,
+};

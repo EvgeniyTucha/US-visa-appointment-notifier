@@ -47,7 +47,14 @@ $ npm start
 
 ## Configuration
 
-copy the example configuration file exampe in `.env.example`, rename the copied version to `.env` and replace the values.
+Two files (see [docs/adr/0003-per-account-config-folder.md](docs/adr/0003-per-account-config-folder.md)):
+
+- **Global settings** in `.env`: copy `.env.example` to `.env` and replace the values.
+- **The Account** (portal login, schedule, dates, Telegram chat) in `data/accounts/<account-id>/config.env`: copy `accounts/example/config.env.example` there. `<account-id>` is a short name of your choice. The file is re-read before every check, so edits apply without a restart.
+
+Everything the bot writes for the Account (`attempt-log.jsonl`, `dates.csv`, `screenshots/`) lives next to its `config.env`.
+
+**Upgrading from the single `.env`:** move `EMAIL`, `PASSWORD`, `COUNTRY_CODE`, `SCHEDULE_ID`, `FACILITY_ID`, `NOTIFY_ON_DATE_BEFORE`, `EARLIEST_DATE_SHIFT` and `NOTIFY_TG_CHAT_ID` from `.env` into the Account's `config.env`. On the first start an old `attempt-log.jsonl` or `dates.csv` in the app directory is moved into the Account folder.
 
 ### MailGun config values
 
@@ -67,4 +74,4 @@ You can create a free account with <https://www.mailgun.com/> which should be su
   `npm install puppeteer-extra puppeteer-extra-plugin-stealth node-telegram-bot-api`
 - start the process with `npm start`
 - `npm run dry-run` does one check that changes nothing: it reports the earliest date, its times, the remaining reschedule attempts and whether the bot would reschedule, and opens the reschedule form without submitting it
-- the portal allows 3 reschedules per appointment and then locks it. The bot reads the remaining count on every check and never spends the last `RESERVE` (default 1) attempts itself; then it only notifies you about earlier dates. Each check is logged to `attempt-log.jsonl`; after booking a new appointment run `npm run reset-cap`. See [docs/adr/0001-reschedule-cap-policy.md](docs/adr/0001-reschedule-cap-policy.md)
+- the portal allows 3 reschedules per appointment and then locks it. The bot reads the remaining count on every check and never spends the last `RESERVE` (default 1) attempts itself; then it only notifies you about earlier dates. Each check is logged to the Account's `attempt-log.jsonl`; after booking a new appointment run `npm run reset-cap`. See [docs/adr/0001-reschedule-cap-policy.md](docs/adr/0001-reschedule-cap-policy.md)
