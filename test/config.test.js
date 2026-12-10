@@ -11,9 +11,13 @@ const VALID = {
     COUNTRY_CODE: 'en-ca',
     SCHEDULE_ID: '51234567',
     FACILITY_ID: '95',
+    NOTIFY_TG_CHAT_ID: '-100123',
+};
+// The Date rule keys of a config.env from before docs/adr/0005.
+const LEGACY = {
     NOTIFY_ON_DATE_BEFORE: '2031-01-01',
     EARLIEST_DATE_SHIFT: '2',
-    NOTIFY_TG_CHAT_ID: '-100123',
+    EXCLUDED_DATES: '2030-03-10,2030-04-01..2030-04-07',
 };
 
 function tempDataDir(t) {
@@ -39,9 +43,8 @@ test('loads a valid Account config with its folder paths and portal URLs', t => 
     assert.equal(account.id, 'alex');
     assert.equal(account.EMAIL, VALID.EMAIL);
     assert.equal(account.PASSWORD, VALID.PASSWORD);
-    assert.equal(account.EARLIEST_DATE_SHIFT, 2);
-    assert.equal(account.NOTIFY_ON_DATE_BEFORE, '2031-01-01');
     assert.equal(account.NOTIFY_TG_CHAT_ID, '-100123');
+    assert.deepEqual(account.legacyDateRules, {});
     assert.deepEqual(account.loginCred, {EMAIL: VALID.EMAIL, PASSWORD: VALID.PASSWORD});
     assert.equal(account.siteInfo.APPOINTMENTS_URL, 'https://ais.usvisa-info.com/en-ca/niv/schedule/51234567/appointment');
     assert.equal(account.siteInfo.AVAILABLE_TIMES_URL, account.siteInfo.APPOINTMENTS_URL + '/times/95.json');
@@ -51,6 +54,7 @@ test('loads a valid Account config with its folder paths and portal URLs', t => 
         attemptLog: path.join(dir, 'attempt-log.jsonl'),
         datesCsv: path.join(dir, 'dates.csv'),
         screenshots: path.join(dir, 'screenshots'),
+        dateRules: path.join(dir, 'date-rules.json'),
     });
 });
 
@@ -62,22 +66,30 @@ test('loading does not touch process.env', t => {
     assert.equal(process.env.EMAIL, before);
 });
 
+test('the old Date rule keys are not required, and when present they are passed on raw, never validated', t => {
+    const dataDir = tempDataDir(t);
+    writeAccount(dataDir, 'alex', {...VALID, ...LEGACY, NOTIFY_ON_DATE_BEFORE: 'soon'});
+    const account = config.loadAccount(config.findAccount(dataDir));
+    assert.deepEqual(account.legacyDateRules, {...LEGACY, NOTIFY_ON_DATE_BEFORE: 'soon'});
+    assert.equal(account.excludedDates, undefined, 'the Date rules come from date-rules.json only');
+    assert.equal(account.NOTIFY_ON_DATE_BEFORE, undefined);
+    assert.deepEqual(config.ACCOUNT_KEYS.filter(key => config.LEGACY_KEYS.includes(key)), []);
+});
+
 test('a missing key is an error naming the Account and the key, with no env fallback', t => {
     const dataDir = tempDataDir(t);
-    const {PASSWORD, EARLIEST_DATE_SHIFT, ...rest} = VALID;
+    const {PASSWORD, FACILITY_ID, ...rest} = VALID;
     writeAccount(dataDir, 'alex', rest);
     const saved = process.env.PASSWORD;
     process.env.PASSWORD = 'from-env';
     t.after(() => { if (saved === undefined) delete process.env.PASSWORD; else process.env.PASSWORD = saved; });
     assert.throws(() => config.loadAccount(config.findAccount(dataDir)),
         err => err instanceof config.ConfigError && /Account alex/.test(err.message) &&
-            /PASSWORD/.test(err.message) && /EARLIEST_DATE_SHIFT/.test(err.message));
+            /PASSWORD/.test(err.message) && /FACILITY_ID/.test(err.message));
 });
 
 test('malformed values are errors naming the Account', t => {
     const cases = {
-        NOTIFY_ON_DATE_BEFORE: '2031-13-01',
-        EARLIEST_DATE_SHIFT: 'two',
         SCHEDULE_ID: 'abc',
         FACILITY_ID: '',
         COUNTRY_CODE: 'canada',
@@ -95,8 +107,8 @@ test('malformed values are errors naming the Account', t => {
 
 test('an unknown key is an error, so typos do not silently do nothing', t => {
     const dataDir = tempDataDir(t);
-    writeAccount(dataDir, 'alex', {...VALID, NOTIFY_BEFORE: '2030-01-01'});
-    assert.throws(() => config.loadAccount(config.findAccount(dataDir)), /Unknown key.*NOTIFY_BEFORE/);
+    writeAccount(dataDir, 'alex', {...VALID, EXCLUDE_DATES: '2030-01-01'});
+    assert.throws(() => config.loadAccount(config.findAccount(dataDir)), /Unknown key.*EXCLUDE_DATES/);
 });
 
 test('a missing config.env is an error naming the Account', t => {
@@ -109,9 +121,11 @@ test('edits to config.env are seen on the next load', t => {
     const dataDir = tempDataDir(t);
     writeAccount(dataDir, 'alex');
     const ref = config.findAccount(dataDir);
-    assert.equal(config.loadAccount(ref).NOTIFY_ON_DATE_BEFORE, '2031-01-01');
-    writeAccount(dataDir, 'alex', {...VALID, NOTIFY_ON_DATE_BEFORE: '2030-06-01'});
-    assert.equal(config.loadAccount(ref).NOTIFY_ON_DATE_BEFORE, '2030-06-01');
+    assert.equal(config.loadAccount(ref).FACILITY_ID, '95');
+    writeAccount(dataDir, 'alex', {...VALID, FACILITY_ID: '94'});
+    const reloaded = config.loadAccount(ref);
+    assert.equal(reloaded.FACILITY_ID, '94');
+    assert.match(reloaded.siteInfo.AVAILABLE_TIMES_URL, /\/times\/94\.json$/);
 });
 
 test('exactly one Account folder is required', t => {
