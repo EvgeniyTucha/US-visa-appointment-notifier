@@ -28,6 +28,7 @@ async function setup(t, options = {}) {
     const calls = {urls: [], headers: [], posts: [], messages: [], screenshots: [], logs: []};
     let url;
     let posted = false;
+    let navigated = false;
     const field = {type: async () => {}, click: async () => {}};
     const form = {
         $eval: async selector => `value-of-${/name="([^"]+)"/.exec(selector)[1]}`,
@@ -36,10 +37,11 @@ async function setup(t, options = {}) {
     const page = {
         goto: async value => { url = value; calls.urls.push(value); },
         setUserAgent: async () => {},
-        waitForNavigation: async () => {},
+        waitForNavigation: async () => { navigated = true; },
         setExtraHTTPHeaders: async value => calls.headers.push(value),
         $: async selector => {
-            if (selector === 'form#sign_in_form') return {$: async () => field};
+            // After submitting, the portal shows the sign-in form again only when it rejected the login.
+            if (selector === 'form#sign_in_form') return navigated && !options.loginRejected ? null : {$: async () => field};
             assert.equal(selector, 'form#appointment-form');
             if (options.formMissing) return null;
             if (warning && !url.includes('confirmed_limit_message=1')) return null;
@@ -53,9 +55,10 @@ async function setup(t, options = {}) {
                 calls.posts.push({action: args[0], formData: args[1]});
                 return {status: 200, ok: true, redirected: true, url: 'done'};
             }
+            if (source.includes('flash_messages')) return 'Invalid email or password.';
             if (url.endsWith('/users/sign_in')) return options.booked || '1 June, 2030, 10:00';
             if (url.endsWith('/niv')) return posted ? (options.bookedAfter || '1 April, 2030, 10:00') : (options.booked || '1 June, 2030, 10:00');
-            if (url.includes('/days/')) return JSON.stringify((options.dates || ['2030-04-01']).map(date => ({date})));
+            if (url.includes('/days/')) return options.daysBody !== undefined ? options.daysBody : JSON.stringify((options.dates || ['2030-04-01']).map(date => ({date})));
             if (url.includes('/times/')) return JSON.stringify({available_times: options.times || ['09:00']});
             throw new Error('Unexpected page evaluation on ' + url);
         },
@@ -72,7 +75,6 @@ async function setup(t, options = {}) {
             sendTelegramScreenshot: async (p, name) => calls.screenshots.push(name),
             sendTelegramScreenshotSecure: async () => {},
         },
-        './cronJob': {},
     };
     const originalLoad = Module._load;
     const indexPath = require.resolve('../index');
@@ -243,4 +245,36 @@ test('the old Date rule keys in config.env are copied into date-rules.json once'
     const rules = JSON.parse(fs.readFileSync(path.join(path.dirname(attemptLog), 'date-rules.json'), 'utf8'));
     assert.deepEqual([rules.notifyBefore, rules.earliestDateShift, rules.updatedBy], ['2031-01-01', 3, 'config.env']);
     assert.equal(calls.messages.filter(msg => /were copied from config.env/.test(msg)).length, 1);
+});
+
+test('two rejected sign-ins in a row set a Login stop: no more logins until the login keys change', async t => {
+    const {app, calls, log, attemptLog} = await setup(t, {loginRejected: true});
+    assert.deepEqual(await app.process(), {status: 'error'});
+    assert.match(calls.messages.join('\n'), /Sign-in rejected: Invalid email or password/);
+    assert.deepEqual(await app.process(), {status: 'error'});
+    assert.match(calls.messages.at(-1), /Login stop for Account test: login failed 2 times in a row/);
+    assert.deepEqual(log().map(r => r.status), ['error', 'error', 'login-stop']);
+    const logins = calls.urls.length;
+    assert.deepEqual(await app.process(), {status: 'login-stop'});
+    assert.equal(calls.urls.length, logins, 'no login while stopped');
+    const configFile = path.join(path.dirname(attemptLog), 'config.env');
+    fs.writeFileSync(configFile, fs.readFileSync(configFile, 'utf8').replace("PASSWORD='test'", "PASSWORD='new'"));
+    await app.process();
+    assert.match(calls.messages.join('\n'), /Login stop is cleared/);
+    assert.ok(calls.urls.length > logins, 'logs in again');
+});
+
+test('a failure of the same kind alerts once per Failure streak', async t => {
+    const {app, calls} = await setup(t, {daysBody: '<html>maintenance</html>'});
+    await app.process();
+    await app.process();
+    assert.equal(calls.messages.filter(msg => /page-changed/i.test(msg)).length, 1);
+});
+
+test('hourly stats are built from the attempt log and sent inside Operating hours', async t => {
+    const {app, calls} = await setup(t);
+    await app.process();
+    const text = await app.sendHourlyStats(new Date(Date.now() + 60 * 60 * 1000));
+    assert.match(text, /Checks: 1/);
+    assert.equal(calls.messages.at(-1), text);
 });
