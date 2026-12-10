@@ -10,6 +10,8 @@ const {delay, logStep, debug} = require('./utils');
 const {sendTelegramNotification, sendTelegramScreenshot, sendTelegramScreenshotSecure} = require('./notifier');
 const {getClosestDates, logAnalyzer} = require('./cronJob');
 const {isWithinOperatingHours, parseBookedDate} = require('./time');
+const attemptState = require('./attempt-state');
+const rescheduleCap = require('./reschedule-cap');
 const {
     siteInfo,
     loginCred,
@@ -18,7 +20,10 @@ const {
     MAX_NUMBER_OF_POLL,
     NOTIFY_ON_DATE_BEFORE,
     EARLIEST_DATE_SHIFT,
-    OPERATING_HOURS
+    OPERATING_HOURS,
+    RESERVE,
+    RESCHEDULE_COOLDOWN_HOURS,
+    ATTEMPT_LOG
 } = require('./config');
 
 let maxTries = MAX_NUMBER_OF_POLL
@@ -71,8 +76,12 @@ const loginAndFetchActiveBookingDate = async (page) => {
         throw new ApplicationError("No date found in the body text");
     }
     logStep(`Parsed booked date: ${format(parsedDate, dateFormat)} from profile`);
+    return parsedDate;
+}
 
-    const newDate = subDays(parsedDate, 2);
+// The comparison threshold: booked date minus 2 days.
+function comparisonThreshold(bookedDate) {
+    const newDate = subDays(bookedDate, 2);
     logStep(`Booked date -2 days to compare: ${format(newDate, dateFormat)}`);
     return newDate;
 }
@@ -115,31 +124,50 @@ async function postRequestForReschedule(page, action, formData) {
 // form; its Continue button is a GET with confirmed_limit_message=1.
 const CONFIRMED_APPOINTMENTS_URL = () => `${siteInfo.APPOINTMENTS_URL}?confirmed_limit_message=1&commit=Continue`;
 
-async function openRescheduleForm(page) {
+// Opens /appointment, which shows the Scheduling Limit Warning with the portal's
+// remaining-count. Reading it spends nothing. remaining is null when the warning
+// or its count is missing (the cap policy then fails closed).
+async function readLimitWarning(page) {
     // Drop the JSON/XHR headers left by the date lookups: these are HTML pages.
     await page.setExtraHTTPHeaders({});
     await page.goto(siteInfo.APPOINTMENTS_URL);
-    let form = await page.$('form#appointment-form');
+    const form = await page.$('form#appointment-form');
+    if (form) {
+        logStep('Scheduling Limit Warning not shown, remaining attempts unknown');
+        return {form, remaining: null};
+    }
+    const remaining = await page.evaluate(() => {
+        const match = document.body.innerText.match(/You have (\d+) remaining attempt/);
+        return match ? Number(match[1]) : null;
+    });
+    logStep(`Scheduling Limit Warning shown, remaining attempts: ${remaining}`);
+    return {form: null, remaining};
+}
+
+async function openRescheduleForm(page) {
+    let {form, remaining} = await readLimitWarning(page);
     if (!form) {
-        const remaining = await page.evaluate(() => {
-            const match = document.body.innerText.match(/You have (\d+) remaining attempt/);
-            return match ? Number(match[1]) : null;
-        });
-        logStep(`Scheduling Limit Warning shown, remaining attempts: ${remaining}`);
         await page.goto(CONFIRMED_APPOINTMENTS_URL());
         form = await page.$('form#appointment-form');
     }
     if (!form) throw new ApplicationError('Reschedule form not found after the Scheduling Limit Warning');
-    return form;
+    return {form, remaining};
 }
 
-async function reschedule(page, earliestDateAvailable, appointment_time, facility_id) {
+// guard.expectedRemaining: the count this check's cap decision was based on; the
+// POST is only sent if the portal still shows exactly that. guard.onPosted runs
+// right before the POST, so a later failure is recorded as unconfirmed.
+// Errors are alerted here (with a screenshot), marked `alerted` and rethrown.
+async function reschedule(page, earliestDateAvailable, appointment_time, facility_id, onConfirmed = () => {}, guard = {}) {
     const now = new Date();
     const formattedNowDate = format(now, dateFormat);
     const dateAsStr = format(earliestDateAvailable, dateFormat);
     logStep(`Starting Reschedule for the (${dateAsStr} ${appointment_time})`);
     try {
-        const form = await openRescheduleForm(page);
+        const {form, remaining} = await openRescheduleForm(page);
+        if (guard.expectedRemaining !== undefined && remaining !== guard.expectedRemaining) {
+            throw new ApplicationError(`Remaining attempts changed from ${guard.expectedRemaining} to ${remaining} before the reschedule; not submitting`);
+        }
         const read = name => form.$eval(`input[name="${name}"]`, el => el.value);
         const action = await form.evaluate(el => el.action);
 
@@ -153,12 +181,14 @@ async function reschedule(page, earliestDateAvailable, appointment_time, facilit
             "commit": "Reschedule",
         };
 
+        if (guard.onPosted) guard.onPosted();
         const response = await postRequestForReschedule(page, action, formData);
 
         const bookedDate = await getMainPageDetails(page);
         const bookedDateStr = format(bookedDate, dateFormat)
         logStep(`Booked date: ${bookedDateStr} vs earliest date: ${dateAsStr}`)
         if (bookedDateStr === dateAsStr) {
+            onConfirmed(bookedDateStr);
             const msg = `Rescheduled Successfully! ${dateAsStr} ${appointment_time}`;
             await sendTelegramNotification(msg);
             await sendTelegramScreenshotSecure(page, `reschedule_successful_${formattedNowDate}`);
@@ -167,11 +197,15 @@ async function reschedule(page, earliestDateAvailable, appointment_time, facilit
             await sendTelegramNotification(msg);
             await sendTelegramScreenshotSecure(page, `reschedule_failed_${formattedNowDate}`);
             logStep(`Response for reschedule failed ${JSON.stringify(response)}`)
+            throw new ApplicationError('Reschedule was not confirmed');
         }
     } catch (error) {
         console.error('Error during reschedule:', error);
         await sendTelegramNotification(`Huston we have a problem during ALT rescheduling: ${error}`);
         await sendTelegramScreenshot(page, `error_alt_reschedule_on_date_${formattedNowDate}`);
+        // Already alerted: the check's own error handling must not alert again.
+        if (error && typeof error === 'object') error.alerted = true;
+        throw error;
     }
 }
 
@@ -225,75 +259,159 @@ const checkForAvailableTimes = async (page, earliestDateStr) => {
     return availableTimes;
 }
 
-const process = async () => {
-    const StealthPlugin = require('puppeteer-extra-plugin-stealth');
-    puppeteer.use(StealthPlugin());
-    const browser = await puppeteer.launch(!IS_PROD ? {headless: false} : {
-        headless: true,
-        args: ['--no-sandbox', '--disable-setuid-sandbox']
-    });
-
-    logStep(`starting process with ${maxTries} tries left`);
-
-    const now = new Date();
-    let page;
-    for (let i = 0; i < 3; i++) {
-        try {
-            page = await browser.newPage();
-            break;
-        } catch (err) {
-            console.error(`newPage() failed [attempt ${i + 1}]:`, err);
-            await delay(0.5);
-        }
+// One check. With dryRun it reports what it found and what the cap would allow,
+// walks the reschedule path up to (not including) the POST, and changes nothing.
+// Returns {status}, or {stop: true, reason} when checks must stop.
+const process = async (dryRun = false) => {
+    const logOptions = {path: ATTEMPT_LOG};
+    const guard = attemptState.checkGuard(logOptions);
+    if (guard.blocked) {
+        logStep(`Attempt blocked: ${guard.reason}`);
+        // An unreadable log fails closed (docs/adr/0001).
+        if (guard.reason === 'invalid-log') return {...guard, stop: true};
+        return guard;
     }
-    if (!page) {
-        throw new Error("Failed to open new page after 3 attempts");
-    }
-    try {
+    if (!dryRun) {
         if (maxTries-- <= 0) {
             await sendTelegramNotification('Max retries reached. Please restart the process.');
             console.log('Reached Max tries')
-            return
+            return {stop: true, reason: 'max-tries'};
+        }
+        logStep(`starting process with ${maxTries} tries left`);
+    }
+
+    let browser;
+    let page;
+    let status = dryRun ? 'dry-run' : 'no-slots';
+    let recorded = false;
+    let posted = false;
+    const availability = {closestDate: null, closestTime: null};
+    // Cap fields for this check's log entry (dry runs record none: they never count).
+    const entry = {};
+    const now = new Date();
+    try {
+        const StealthPlugin = require('puppeteer-extra-plugin-stealth');
+        puppeteer.use(StealthPlugin());
+        browser = await puppeteer.launch(!IS_PROD ? {headless: false} : {
+            headless: true,
+            args: ['--no-sandbox', '--disable-setuid-sandbox']
+        });
+        for (let i = 0; i < 3; i++) {
+            try {
+                page = await browser.newPage();
+                break;
+            } catch (err) {
+                console.error(`newPage() failed [attempt ${i + 1}]:`, err);
+                await delay(0.5);
+            }
+        }
+        if (!page) {
+            throw new Error("Failed to open new page after 3 attempts");
         }
 
-        const activeAppointmentDate = await loginAndFetchActiveBookingDate(page);
+        const bookedDate = await loginAndFetchActiveBookingDate(page);
+        const bookedDateStr = format(bookedDate, dateFormat);
+        const activeAppointmentDate = comparisonThreshold(bookedDate);
+
+        // Reschedule cap (docs/adr/0001): read the portal count every check.
+        const {remaining} = await readLimitWarning(page);
+        const cap = rescheduleCap.assess(attemptState.readRecords(logOptions),
+            {remaining, bookedDate: bookedDateStr}, {now, reserve: RESERVE, cooldownHours: RESCHEDULE_COOLDOWN_HOURS});
+        const capSummary = `Remaining attempts: ${remaining === null ? 'unknown' : remaining}` +
+            (cap.effectiveRemaining !== null && cap.effectiveRemaining !== remaining ? ` (${cap.effectiveRemaining} by the log)` : '') +
+            `, Reserve: ${RESERVE}`;
+        const capDecision = cap.canReschedule ? 'would reschedule'
+            : `would not reschedule (${rescheduleCap.describeReason(cap.reason)})`;
+        logStep(`${capSummary}; ${capDecision}`);
+        if (!dryRun) {
+            entry.remaining = remaining;
+            entry.bookedDate = bookedDateStr;
+            for (const reconcileStatus of cap.reconcile) attemptState.appendAttempt(reconcileStatus, {...logOptions, now});
+            for (const alert of cap.alerts) {
+                logStep(alert);
+                await sendTelegramNotification(alert);
+            }
+        }
 
         const earliestDateAvailable = await checkForSchedules(page);
+        const earliestDateStr = earliestDateAvailable && format(earliestDateAvailable, dateFormat);
+        let availableTimes;
         if (earliestDateAvailable) {
-            let earliestDateStr = format(earliestDateAvailable, dateFormat);
-
-            if (!isBefore(earliestDateAvailable, activeAppointmentDate)) {
-                logStep(`Earliest date [${format(earliestDateAvailable, dateFormat)}] available to book is after already scheduled appointment on [${format(activeAppointmentDate, dateFormat)}]`)
+            availability.closestDate = earliestDateStr;
+            if (dryRun || isBefore(earliestDateAvailable, activeAppointmentDate)) {
+                availableTimes = await checkForAvailableTimes(page, earliestDateStr);
+                if (availableTimes) availability.closestTime = [...availableTimes].sort()[0];
             } else {
-                let availableTimes = await checkForAvailableTimes(page, earliestDateStr);
+                logStep(`Earliest date [${earliestDateStr}] available to book is after already scheduled appointment on [${format(activeAppointmentDate, dateFormat)}]`)
+            }
+        }
 
-                if (availableTimes) {
-                    logStep(`Earliest date found is ${earliestDateStr}, available times are ${availableTimes}`);
+        if (dryRun) {
+            // Walk the same path a real reschedule takes, up to (not including) the POST.
+            await openRescheduleForm(page);
+            const capLine = `${capSummary}; the bot ${capDecision}.`;
+            if (!earliestDateAvailable) {
+                const msg = `Dry run: no available appointment dates found. No appointment was changed. ${capLine}`;
+                logStep(msg);
+                await sendTelegramNotification(msg);
+                return {status};
+            }
+            const times = availableTimes ? availableTimes.join(', ') : 'none';
+            const msg = `Dry run successful: earliest available date ${earliestDateStr}; available times: ${times}. ` +
+                `No appointment was changed. ${capLine}`;
+            logStep(msg);
+            await sendTelegramNotification(msg);
+            await sendTelegramScreenshot(page, `dry_run_${format(now, dateFormat)}`);
+            return {status};
+        }
 
-                    writeDateToFile(now, earliestDateStr, availableTimes).catch(console.error);
+        if (availableTimes) {
+            logStep(`Earliest date found is ${earliestDateStr}, available times are ${availableTimes}`);
+            writeDateToFile(now, earliestDateStr, availableTimes).catch(console.error);
 
-                    let shiftDate = addDays(now, EARLIEST_DATE_SHIFT);
-                    if (isBefore(earliestDateAvailable, shiftDate)) {
-                        const msg = `Earliest date ${earliestDateStr} is before minimum allowed date ${shiftDate}`;
-                        logStep(msg);
-                        throw new ApplicationError(msg);
-                    }
-
-                    if (isBefore(earliestDateAvailable, parseISO(NOTIFY_ON_DATE_BEFORE))) {
-                        await reschedule(page, earliestDateAvailable, availableTimes[0], siteInfo.FACILITY_ID);
-                    }
-                }
+            const shiftDate = addDays(now, EARLIEST_DATE_SHIFT);
+            if (isBefore(earliestDateAvailable, shiftDate)) {
+                logStep(`Earliest date ${earliestDateStr} is before minimum allowed date ${format(shiftDate, dateFormat)}`);
+            } else if (!isBefore(earliestDateAvailable, parseISO(NOTIFY_ON_DATE_BEFORE))) {
+                logStep(`Earliest date ${earliestDateStr} is not before NOTIFY_ON_DATE_BEFORE (${NOTIFY_ON_DATE_BEFORE})`);
+            } else if (cap.canReschedule) {
+                await reschedule(page, earliestDateAvailable, availableTimes[0], siteInfo.FACILITY_ID, newBookedDate => {
+                    status = 'rescheduled';
+                    attemptState.appendAttempt(status, {...logOptions, availability, ...entry, bookedDate: newBookedDate});
+                    recorded = true;
+                }, {expectedRemaining: remaining, onPosted: () => { posted = true; }});
+            } else if (!cap.alertedDate || earliestDateStr < cap.alertedDate) {
+                // Notify-only mode: tell the human, once per new earlier date.
+                const msg = `Earlier date available: ${earliestDateStr} (times: ${availableTimes.join(', ')}). ` +
+                    `The bot will not reschedule because ${rescheduleCap.describeReason(cap.reason)}. ${capSummary}. ` +
+                    `Reschedule by hand if you want it.`;
+                logStep(msg);
+                await sendTelegramNotification(msg);
+                entry.alertedDate = earliestDateStr;
             }
         }
     } catch (err) {
+        // A POST that was sent but not confirmed counts as spent (unconfirmed) until the portal says otherwise.
+        if (status !== 'rescheduled') status = posted ? 'unconfirmed' : 'error';
         console.error(err);
-        if (err.name !== 'TimeoutError' && err.name !== 'ApplicationError') {
+        if (!err.alerted && err.name !== 'TimeoutError' && err.name !== 'ApplicationError') {
             await sendTelegramNotification(`Huston we have a problem: ${err}`);
         }
     } finally {
-        await page.close();
-        await browser.close();
+        try {
+            if (!recorded) {
+                attemptState.appendAttempt(status, {
+                    ...logOptions,
+                    ...(status === 'no-slots' || status === 'unconfirmed' ? {availability} : {}),
+                    ...entry,
+                });
+            }
+        } finally {
+            if (page) await page.close().catch(console.error);
+            if (browser) await browser.close().catch(console.error);
+        }
     }
+    return {status};
 }
 
 async function writeDateToFile(now, earliestDateStr, availableTimes) {
@@ -310,7 +428,11 @@ function getAvailableTimesUrl(availableDate) {
     return siteInfo.AVAILABLE_TIMES_URL + `?date=${availableDate}&appointments[expedite]=false`
 }
 
-if (require.main === module) (async () => {
+const IS_DRY_RUN = global.process.argv.includes('--dry-run');
+
+if (require.main === module && IS_DRY_RUN) process(true).catch(console.error);
+
+if (require.main === module && !IS_DRY_RUN) (async () => {
     try {
         while (true) {
             try {
@@ -323,7 +445,14 @@ if (require.main === module) (async () => {
                 await delay(30);
                 continue;
             }
-            await process();
+            const result = await process();
+            if (result && result.stop) {
+                if (result.reason === 'invalid-log') {
+                    throw new Error(`the attempt log ${ATTEMPT_LOG} is invalid; fix or move it, then restart`);
+                }
+                logStep(`Stopping checks: ${result.reason}`);
+                break;
+            }
             logStep(`Sleeping for ${NEXT_SCHEDULE_POLL_MIN} minutes`);
             await delay(NEXT_SCHEDULE_POLL_MIN);
         }
@@ -338,7 +467,7 @@ function addDays(theDate, days) {
 }
 
 // Schedule the function to run daily at 00:01 (1 minute past midnight)
-if (require.main === module) cron.schedule('1 0 * * *', () => {
+if (require.main === module && !IS_DRY_RUN) cron.schedule('1 0 * * *', () => {
     logStep('Running scheduled task for daily closest dates');
     getClosestDates().then(result => {
         console.log(result);
@@ -348,7 +477,7 @@ if (require.main === module) cron.schedule('1 0 * * *', () => {
 });
 
 // Schedule the function to run daily at 00:02 (2 minutes past midnight)
-if (require.main === module) cron.schedule('2 0 * * *', () => {
+if (require.main === module && !IS_DRY_RUN) cron.schedule('2 0 * * *', () => {
     logStep('Running scheduled task log analyzer');
     logAnalyzer().then(result => {
         console.log(result);
@@ -379,4 +508,4 @@ function safeJsonParse(jsonString) {
     }
 }
 
-module.exports = {reschedule};
+module.exports = {process, reschedule};
