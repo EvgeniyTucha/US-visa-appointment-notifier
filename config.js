@@ -1,4 +1,5 @@
 const {th} = require("date-fns/locale");
+const {parseOperatingHours} = require('./time');
 module.exports = {
     loginCred: {
         EMAIL: process.env.EMAIL,
@@ -35,6 +36,7 @@ module.exports = {
     MAX_NUMBER_OF_POLL: process.env.MAX_NUMBER_OF_POLL || 250, // number of polls before stopping
     NOTIFY_ON_DATE_BEFORE: process.env.NOTIFY_ON_DATE_BEFORE, // in ISO format i.e YYYY-MM-DD
     EARLIEST_DATE_SHIFT: process.env.EARLIEST_DATE_SHIFT || 1, // default to 1 day shift
+    OPERATING_HOURS: parseOperatingHours(process.env.OPERATING_HOURS || '00-24'), // daily window for checks, default always on
 
     telegram: {
         NOTIFY_TG_CHAT_ID: process.env.NOTIFY_TG_CHAT_ID, // chat id to send notification
