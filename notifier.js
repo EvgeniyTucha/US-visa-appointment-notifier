@@ -1,23 +1,53 @@
-require('dotenv').config();
+const fs = require('fs');
+const path = require('path');
 const TelegramBot = require('node-telegram-bot-api');
 
-const config = require("./config");
-const {da} = require("date-fns/locale");
 const {logStep} = require("./utils");
+const {pruneFiles} = require('./data-folder');
 
-const botToken = config.telegram.NOTIFY_TG_TOKEN;
-const chatId = config.telegram.NOTIFY_TG_CHAT_ID;
+const SCREENSHOT_KEEP = 50;
+
+// Set by index.js: the token from the global env, the chat and screenshots/
+// folder from the Account config (re-applied after every reload).
+const target = {token: undefined, chatId: undefined, screenshotsDir: undefined};
+
+function configureNotifier(options) {
+    Object.assign(target, options);
+}
+
+function bot() {
+    if (!target.token || !target.chatId) return null;
+    return new TelegramBot(target.token, {polling: false});
+}
+
+function screenshotPath(fileName) {
+    const dir = target.screenshotsDir || '.';
+    fs.mkdirSync(dir, {recursive: true});
+    return path.join(dir, `${fileName}.png`);
+}
+
+function pruneScreenshots() {
+    try {
+        if (target.screenshotsDir) pruneFiles(target.screenshotsDir, SCREENSHOT_KEEP, '.png');
+    } catch (err) {
+        console.error('Failed to prune screenshots:', err);
+    }
+}
 
 const sendTelegramNotification = async (message) => {
-    const bot = new TelegramBot(botToken, {polling: false});
-    bot.sendMessage(chatId, message)
+    const client = bot();
+    if (!client) {
+        logStep(`Telegram not configured, not sent: ${message}`);
+        return;
+    }
+    await client.sendMessage(target.chatId, message)
         .then(() => console.log('Notification sent!'))
         .catch((err) => console.error('Error sending notification:', err));
 };
 
 const sendTelegramScreenshot = async (page, fileName) => {
     try {
-        const logName = `${fileName}.png`;
+        const logName = screenshotPath(fileName);
 
         const dimensions = await page.evaluate(() => {
             return {
@@ -28,8 +58,9 @@ const sendTelegramScreenshot = async (page, fileName) => {
 
         if (dimensions.width > 0 && dimensions.height > 0) {
             await page.screenshot({path: logName, fullPage: true});
-            const bot = new TelegramBot(botToken, {polling: false});
-            bot.sendPhoto(chatId, logName)
+            pruneScreenshots();
+            const client = bot();
+            if (client) await client.sendPhoto(target.chatId, logName)
                 .then(() => console.log('Screenshot sent!'))
                 .catch((err) => console.error('Error sending screenshot:', err));
         } else {
@@ -45,7 +76,7 @@ const sendTelegramScreenshot = async (page, fileName) => {
 
 const sendTelegramScreenshotSecure = async (page, fileName) => {
     try {
-        const logName = `${fileName}.png`;
+        const logName = screenshotPath(fileName);
 
         const element = await page.$('.application.attend_appointment.card.success');
 
@@ -70,8 +101,9 @@ const sendTelegramScreenshotSecure = async (page, fileName) => {
             }, element);
 
             await element.screenshot({path: logName});
-            const bot = new TelegramBot(botToken, {polling: false});
-            bot.sendPhoto(chatId, logName)
+            pruneScreenshots();
+            const client = bot();
+            if (client) client.sendPhoto(target.chatId, logName)
                 .then(() => console.log('Screenshot sent!'))
                 .catch((err) => console.error('Error sending screenshot:', err));
         }
@@ -83,6 +115,7 @@ const sendTelegramScreenshotSecure = async (page, fileName) => {
 };
 
 module.exports = {
+    configureNotifier,
     sendTelegramNotification,
     sendTelegramScreenshot,
     sendTelegramScreenshotSecure
