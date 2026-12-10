@@ -36,6 +36,29 @@ $ npm start
 - you can get the NOTIFY_TG_CHAT_ID by sending a /start command to the bot @userinfobot
 
 
+### Telegram commands
+
+The bot answers commands sent from the Account's chat (`NOTIFY_TG_CHAT_ID`) and ignores every other chat:
+
+| Command | What it does |
+|---|---|
+| `/pause` | Pause: no Checks until `/resume`. A Check already running finishes first. |
+| `/pause 3h`, `/pause 90m`, `/pause 2d`, `/pause 2026-12-20` | Pause until then (a date means midnight at the start of that day); it ends on its own, with a message. |
+| `/resume` | End the Pause. |
+| `/status` | Paused or running, the next Check, any Login stop, and the stats of the last hour. |
+| `/check` | A Dry run now: never reschedules and never counts toward the Reschedule limit. Works while paused and outside Operating hours; refused during a Login stop, while a Check runs, or within 10 minutes of the last Check. |
+| `/rules` | The Date rules: Excluded dates, the latest date and the minimum days from today. |
+| `/excluded` | The Excluded dates. |
+| `/exclude 2027-01-10`, `/exclude 2027-01-10..2027-01-20`, `/exclude 2027-01-10, 2027-02-01..2027-02-03` | Never book these dates. Overlapping ranges are merged. Warns when they cover the Booked appointment: the bot only moves earlier, so a later date must be booked by hand. |
+| `/include <same forms>` | Allow excluded dates again; may split a range. Says "nothing to remove" when none matched. |
+| `/before 2027-06-01`, `/before none` | Only dates before this one (`none`: only the Booked appointment limits). A date after the Booked appointment is accepted but has no effect. |
+| `/mindays 2` | Only dates at least this many days from today (0-60). |
+
+Date rule changes apply at once, from the next Check, and every reply shows the new rules. They are kept in `<DATA_DIR>/accounts/<account-id>/date-rules.json` ([ADR 0005](docs/adr/0005-date-rules-file.md)), written only by the bot (atomically) and re-read every Check; ranges that have ended are dropped whenever it is written. You may edit it by hand as a fallback: `{"excludedDates": [{"from": "2027-01-10", "to": "2027-01-20"}], "notifyBefore": "2027-06-01", "earliestDateShift": 2, "updatedAt": "…", "updatedBy": "@name"}` (`notifyBefore` may be `null`). If it becomes invalid, Checks are skipped with one alert and Date rule commands are refused until it is fixed or deleted (deleted means the defaults: no exclusions, no latest date, 2 days).
+
+The Pause is kept in `<DATA_DIR>/accounts/<account-id>/paused`, so it survives restarts. Hourly stats keep coming while paused (`Mode: paused since …`). Only one process may poll a bot token: a second one gets `409 Conflict`, stops its commands with one alert and keeps checking. Set `TELEGRAM_COMMANDS=off` for a local run while another instance of the bot is running. `--dry-run` and `--capture-limit` never poll.
+
+
 ## How it works
 
 - Logs you into the portal

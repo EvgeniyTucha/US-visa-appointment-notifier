@@ -68,3 +68,12 @@ test('mode: auto, notify-only (reason), stopped (login)', () => {
     assert.equal(currentMode(stopped, {...options, now, configHash: 'a'}), 'stopped (login)');
     assert.equal(currentMode(stopped, {...options, now, configHash: 'b'}), 'auto', 'a changed config.env ends the Login stop');
 });
+
+test('while paused, hourly stats and the nightly summary show mode: paused since …', () => {
+    const pause = {since: local(1, 18, 30), until: local(3, 0)};
+    const hourly = hourlyStats(sample, {...options, from: local(1, 20), to: local(1, 21), now: local(1, 21), pause});
+    assert.match(hourly, /\nMode: paused since 2030-01-01 18:30 \(until 2030-01-03 00:00\)$/);
+    const nightly = nightlySummary(sample, {...options, from: local(1, 16), to: local(2, 2), pause: {since: local(1, 18, 30), until: null}});
+    assert.match(nightly, /\nMode: paused since 2030-01-01 18:30 \(until \/resume\)$/);
+    assert.equal(currentMode(sample, {...options, pause: null}), 'auto');
+});
