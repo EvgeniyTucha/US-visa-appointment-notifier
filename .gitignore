@@ -7,3 +7,4 @@ dates.csv
 *.png
 !email-screen-shot.png
 npm_log.txt
+attempt-log.jsonl
