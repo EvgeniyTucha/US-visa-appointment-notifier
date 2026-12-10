@@ -25,7 +25,8 @@ async function setup(t, options = {}) {
     if (options.legacy) fs.appendFileSync(path.join(accountDir, 'config.env'), options.legacy);
     const attemptLog = path.join(accountDir, 'attempt-log.jsonl');
     const warning = options.warning !== false;
-    const calls = {urls: [], headers: [], posts: [], messages: [], screenshots: [], logs: []};
+    const calls = {urls: [], headers: [], posts: [], messages: [], screenshots: [], logs: [],
+        trace: {events: [], keeps: 0, saves: [], snapshots: []}};
     let url;
     let posted = false;
     let navigated = false;
@@ -74,6 +75,18 @@ async function setup(t, options = {}) {
             sendTelegramNotification: async msg => calls.messages.push(msg),
             sendTelegramScreenshot: async (p, name) => calls.screenshots.push(name),
             sendTelegramScreenshotSecure: async () => {},
+        },
+        './trace': {
+            noopTrace: {event() {}, async snapshot() {}},
+            createTrace: traceOptions => (calls.trace.options = traceOptions, {
+                keep() { calls.trace.keeps++; },
+                get important() { return calls.trace.keeps > 0; },
+                event(step, data) { calls.trace.events.push({step, ...data}); },
+                error(err) { calls.trace.events.push({step: 'error', message: err.message}); },
+                attachPage() {},
+                async snapshot(p, label) { calls.trace.snapshots.push(label); },
+                save(outcome) { calls.trace.saves.push(outcome); return 'trace.json'; },
+            }),
         },
     };
     const originalLoad = Module._load;
@@ -277,4 +290,21 @@ test('hourly stats are built from the attempt log and sent inside Operating hour
     const text = await app.sendHourlyStats(new Date(Date.now() + 60 * 60 * 1000));
     assert.match(text, /Checks: 1/);
     assert.equal(calls.messages.at(-1), text);
+});
+
+test('a trace is saved for a reschedule and an error, not for an ordinary check', async t => {
+    const done = await setup(t);
+    assert.deepEqual(await done.app.process(), {status: 'rescheduled'});
+    assert.deepEqual(done.calls.trace.saves, ['rescheduled']);
+    assert.ok(done.calls.trace.events.some(e => e.step === 'reschedule-post'));
+    assert.match(done.calls.trace.options.dir, /accounts[\\/]test[\\/]traces$/);
+
+    const quiet = await setup(t, {dates: ['2030-06-01'], booked: '1 June, 2030, 10:00'});
+    await quiet.app.process();
+    assert.deepEqual(quiet.calls.trace.saves, []);
+
+    const failed = await setup(t, {daysBody: 'not json'});
+    await failed.app.process();
+    assert.deepEqual(failed.calls.trace.saves, ['error']);
+    assert.ok(failed.calls.trace.snapshots.includes('on-error'));
 });
