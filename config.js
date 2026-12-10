@@ -18,9 +18,10 @@ class ConfigError extends Error {
     }
 }
 
-// Keys that belong in config.env and nowhere else.
-const ACCOUNT_KEYS = ['EMAIL', 'PASSWORD', 'COUNTRY_CODE', 'SCHEDULE_ID', 'FACILITY_ID',
-    'NOTIFY_ON_DATE_BEFORE', 'EARLIEST_DATE_SHIFT', 'NOTIFY_TG_CHAT_ID'];
+// Keys that belong in config.env and nowhere else. The Date rules live in
+// date-rules.json (docs/adr/0005); their old keys here are ignored with a warning.
+const ACCOUNT_KEYS = ['EMAIL', 'PASSWORD', 'COUNTRY_CODE', 'SCHEDULE_ID', 'FACILITY_ID', 'NOTIFY_TG_CHAT_ID'];
+const LEGACY_KEYS = ['EXCLUDED_DATES', 'NOTIFY_ON_DATE_BEFORE', 'EARLIEST_DATE_SHIFT'];
 
 function number(env, key, fallback) {
     if (env[key] === undefined || env[key] === '') return fallback;
@@ -90,13 +91,8 @@ function accountPaths(dir) {
         attemptLog: path.join(dir, 'attempt-log.jsonl'),
         datesCsv: path.join(dir, 'dates.csv'),
         screenshots: path.join(dir, 'screenshots'),
+        dateRules: path.join(dir, 'date-rules.json'),
     };
-}
-
-function isIsoDate(value) {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-    const date = new Date(value + 'T00:00:00Z');
-    return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
 
 function siteInfoFor(countryCode, scheduleId, facilityId) {
@@ -128,12 +124,12 @@ const VALIDATORS = {
     COUNTRY_CODE: v => /^[a-z]{2}-[a-z]{2}$/i.test(v) || 'must look like en-ca',
     SCHEDULE_ID: v => /^\d+$/.test(v) || 'must be a number',
     FACILITY_ID: v => /^\d+$/.test(v) || 'must be a number',
-    NOTIFY_ON_DATE_BEFORE: v => isIsoDate(v) || 'must be a date as YYYY-MM-DD',
-    EARLIEST_DATE_SHIFT: v => /^\d+$/.test(v) || 'must be a whole number of days',
     NOTIFY_TG_CHAT_ID: v => v !== '' || 'must not be empty',
 };
 
 // Reads and validates config.env. Never reads or writes process.env.
+// legacyDateRules holds the raw values of any old Date rule keys still in the
+// file: copied once into date-rules.json (docs/adr/0005), otherwise ignored.
 function loadAccount({id, dir}) {
     const paths = accountPaths(dir);
     const fail = message => new ConfigError(`Account ${id}: ${message}`);
@@ -143,7 +139,7 @@ function loadAccount({id, dir}) {
     } catch (err) {
         throw fail(`cannot read ${paths.config}: ${err.message}`);
     }
-    const unknown = Object.keys(values).filter(key => !ACCOUNT_KEYS.includes(key));
+    const unknown = Object.keys(values).filter(key => !ACCOUNT_KEYS.includes(key) && !LEGACY_KEYS.includes(key));
     if (unknown.length) throw fail(`Unknown key(s) in config.env: ${unknown.join(', ')}`);
     const missing = ACCOUNT_KEYS.filter(key => values[key] === undefined);
     if (missing.length) throw fail(`missing key(s) in config.env: ${missing.join(', ')}`);
@@ -152,6 +148,8 @@ function loadAccount({id, dir}) {
         if (verdict !== true) throw fail(`${key} ${verdict}, got "${key === 'PASSWORD' ? '***' : values[key]}"`);
     }
     const v = key => values[key].trim();
+    const legacyDateRules = {};
+    for (const key of LEGACY_KEYS) if (values[key] !== undefined) legacyDateRules[key] = values[key];
     return {
         id,
         paths,
@@ -160,17 +158,17 @@ function loadAccount({id, dir}) {
         COUNTRY_CODE: v('COUNTRY_CODE'),
         SCHEDULE_ID: v('SCHEDULE_ID'),
         FACILITY_ID: v('FACILITY_ID'),
-        NOTIFY_ON_DATE_BEFORE: v('NOTIFY_ON_DATE_BEFORE'),
-        EARLIEST_DATE_SHIFT: Number(v('EARLIEST_DATE_SHIFT')),
         NOTIFY_TG_CHAT_ID: v('NOTIFY_TG_CHAT_ID'),
         loginCred: {EMAIL: v('EMAIL'), PASSWORD: values.PASSWORD},
         siteInfo: siteInfoFor(v('COUNTRY_CODE'), v('SCHEDULE_ID'), v('FACILITY_ID')),
+        legacyDateRules,
     };
 }
 
 module.exports = {
     ConfigError,
     ACCOUNT_KEYS,
+    LEGACY_KEYS,
     loadSettings,
     dataPaths,
     findAccount,
