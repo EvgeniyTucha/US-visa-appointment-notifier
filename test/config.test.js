@@ -53,6 +53,7 @@ test('loads a valid Account config with its folder paths and portal URLs', t => 
         config: path.join(dir, 'config.env'),
         attemptLog: path.join(dir, 'attempt-log.jsonl'),
         datesCsv: path.join(dir, 'dates.csv'),
+        traces: path.join(dir, 'traces'),
         screenshots: path.join(dir, 'screenshots'),
         dateRules: path.join(dir, 'date-rules.json'),
     });

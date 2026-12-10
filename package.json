@@ -7,6 +7,7 @@
     "test": "node --test test/*.test.js",
     "start": "node index.js",
     "dry-run": "node index.js --dry-run",
+    "capture-limit": "node index.js --capture-limit",
     "reset-cap": "node reset-cap.js"
   },
   "repository": {
