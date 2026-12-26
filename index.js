@@ -1,5 +1,5 @@
 const puppeteer = require('puppeteer-extra');
-const {parseISO, compareAsc, isBefore, format, isEqual} = require('date-fns')
+const {parseISO, compareAsc, isBefore, format, isEqual, subDays} = require('date-fns')
 require('dotenv').config();
 const dateFormat = 'yyyy-MM-dd';
 const cron = require('node-cron');
@@ -9,6 +9,7 @@ const {execSync} = require('child_process');
 const {delay, logStep, debug} = require('./utils');
 const {sendTelegramNotification, sendTelegramScreenshot, sendTelegramScreenshotSecure} = require('./notifier');
 const {getClosestDates, logAnalyzer} = require('./cronJob');
+const {isWithinOperatingHours, parseBookedDate} = require('./time');
 const {
     siteInfo,
     loginCred,
@@ -16,7 +17,8 @@ const {
     NEXT_SCHEDULE_POLL_MIN,
     MAX_NUMBER_OF_POLL,
     NOTIFY_ON_DATE_BEFORE,
-    EARLIEST_DATE_SHIFT
+    EARLIEST_DATE_SHIFT,
+    OPERATING_HOURS
 } = require('./config');
 
 let maxTries = MAX_NUMBER_OF_POLL
@@ -64,17 +66,14 @@ const loginAndFetchActiveBookingDate = async (page) => {
         }
         return null;
     }, countryCode, scheduleId);
-    // Vancouver is in GMT-7 for local time
-    if (!bodyText) {
+    const parsedDate = parseBookedDate(bodyText);
+    if (!parsedDate) {
         throw new ApplicationError("No date found in the body text");
     }
-    const parsedDate = new Date(bodyText + " GMT-7");
-    logStep(`Parsed booked date: ${parsedDate} from profile`);
+    logStep(`Parsed booked date: ${format(parsedDate, dateFormat)} from profile`);
 
-    // Subtract 2 days
-    const twoDaysInMilliseconds = 2 * 24 * 60 * 60 * 1000; // 2 days in milliseconds
-    const newDate = new Date(parsedDate.getTime() - twoDaysInMilliseconds);
-    logStep(`Booked date -2 days to compare: ${newDate}`);
+    const newDate = subDays(parsedDate, 2);
+    logStep(`Booked date -2 days to compare: ${format(newDate, dateFormat)}`);
     return newDate;
 }
 
@@ -88,14 +87,16 @@ const getMainPageDetails = async (page) => {
     await page.goto(siteInfo.BASE_DATA_URL);
 
     const bodyText = await page.evaluate(() => {
-        return document.querySelector('.consular-appt').innerText
+        const element = document.querySelector('.consular-appt');
+        return element ? element.innerText : '';
     });
 
     const match = bodyText.match(/(\d{1,2} \w+, \d{4}, \d{2}:\d{2})/);
-
-    // Vancouver is in GMT-7 for local time
-    const parsedDate = new Date(match[1] + " GMT-7");
-    logStep(`Parsed booked date: ${parsedDate} from profile`);
+    const parsedDate = match && parseBookedDate(match[1]);
+    if (!parsedDate) {
+        throw new ApplicationError('No booked date found on the account page');
+    }
+    logStep(`Parsed booked date: ${format(parsedDate, dateFormat)} from profile`);
 
     return parsedDate;
 }
@@ -303,6 +304,11 @@ function getAvailableTimesUrl(availableDate) {
                 execSync('pkill -f chromium');
             } catch (err) {
                 logStep('No stale chromium processes.');
+            }
+            if (!isWithinOperatingHours(OPERATING_HOURS)) {
+                logStep(`Outside operating hours (current hour: ${new Date().getHours()}). Sleeping for 30 minutes.`);
+                await delay(30);
+                continue;
             }
             await process();
             logStep(`Sleeping for ${NEXT_SCHEDULE_POLL_MIN} minutes`);
