@@ -55,6 +55,7 @@ test('loads a valid Account config with its folder paths and portal URLs', t => 
         datesCsv: path.join(dir, 'dates.csv'),
         traces: path.join(dir, 'traces'),
         screenshots: path.join(dir, 'screenshots'),
+        paused: path.join(dir, 'paused'),
         dateRules: path.join(dir, 'date-rules.json'),
     });
 });
@@ -199,4 +200,11 @@ test('configHash covers only EMAIL, PASSWORD, COUNTRY_CODE and SCHEDULE_ID (the 
         writeAccount(dataDir, 'alex', {...VALID, [key]: key === 'COUNTRY_CODE' ? 'en-gb' : key === 'SCHEDULE_ID' ? '1' : 'changed'});
         assert.notEqual(config.loadAccount(ref).configHash, first, key);
     }
+});
+
+test('global settings: Telegram commands are on unless TELEGRAM_COMMANDS=off', () => {
+    assert.equal(config.loadSettings({}).TELEGRAM_COMMANDS, true);
+    assert.equal(config.loadSettings({TELEGRAM_COMMANDS: 'on'}).TELEGRAM_COMMANDS, true);
+    assert.equal(config.loadSettings({TELEGRAM_COMMANDS: ' OFF '}).TELEGRAM_COMMANDS, false);
+    assert.throws(() => config.loadSettings({TELEGRAM_COMMANDS: 'maybe'}), /TELEGRAM_COMMANDS must be on or off/);
 });

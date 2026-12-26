@@ -7,7 +7,7 @@ const fs = require('fs');
 const path = require('path');
 
 const {delay, logStep, debug} = require('./utils');
-const {configureNotifier, sendTelegramNotification, sendTelegramScreenshot, sendTelegramScreenshotSecure} = require('./notifier');
+const {configureNotifier, sendTelegramNotification, sendTelegramMessage, createUpdatesClient, sendTelegramScreenshot, sendTelegramScreenshotSecure} = require('./notifier');
 const {isWithinOperatingHours, lastWindow, parseBookedDate} = require('./time');
 const attemptState = require('./attempt-state');
 const rescheduleCap = require('./reschedule-cap');
@@ -20,6 +20,9 @@ const {createTrace, noopTrace} = require('./trace');
 const {heartbeatFile, createHeartbeat} = require('./heartbeat');
 const {selectCandidateDate, describeSelection, describeSkipped} = require('./date-selection');
 const dateRulesFile = require('./date-rules');
+const pauseState = require('./pause');
+const commands = require('./commands');
+const {createPoller} = require('./telegram-poller');
 
 // Set by start(): global settings, and the Account whose config.env is re-read every check.
 let settings;
@@ -66,6 +69,14 @@ function isoDay(date) {
     return format(date, dateFormat);
 }
 
+// "config.env still has EXCLUDED_DATES: ignored …", or null when the old lines are gone.
+function legacyDateRulesWarning(target = account) {
+    const keys = Object.keys(target.legacyDateRules || {});
+    if (!keys.length) return null;
+    return `config.env still has ${keys.join(', ')}: ignored, the Date rules are in date-rules.json ` +
+        '(see /rules). Delete these lines from config.env.';
+}
+
 // Upgrade (docs/adr/0005): with no date-rules.json, copy the old config.env
 // values into it once, with one message. Old lines left after that only warn.
 async function migrateDateRules(now = new Date()) {
@@ -88,13 +99,13 @@ async function migrateDateRules(now = new Date()) {
         rules = {...rules, updatedAt: now.toISOString(), updatedBy: 'config.env'};
         dateRulesFile.writeDateRules(file, rules);
         const msg = `Account ${account.id}: the Date rules (${legacyKeys.join(', ')}) were copied from config.env into ` +
-            `${file}. Edit that file from now on; the lines in config.env are now ignored and can be deleted.`;
-        logStep(msg);
+            `date-rules.json. Change them from Telegram from now on (/rules, /exclude, /include, /before, /mindays) ` +
+            `or by editing the file. The lines in config.env are now ignored and can be deleted.\n\n${dateRulesFile.describeRules(rules)}`;
+        logStep(msg.replace(/\n+/g, ' | '));
         await sendTelegramNotification(msg);
     }
-    if (legacyKeys.length) {
-        logStep(`Warning: Account ${account.id}: config.env still has ${legacyKeys.join(', ')}: ignored, the Date rules are in date-rules.json. Delete these lines from config.env.`);
-    }
+    const warning = legacyDateRulesWarning();
+    if (warning) logStep(`Warning: Account ${account.id}: ${warning}`);
 }
 
 // Re-reads config.env and date-rules.json at the start of a check. An invalid
@@ -114,7 +125,8 @@ async function reloadAccount() {
         } catch (err) {
             if (!(err instanceof dateRulesFile.DateRulesError)) throw err;
             key = `Account ${account.id}: ${err.message}`;
-            msg = `${key}. Skipping checks until date-rules.json is fixed, or deleted to use the default Date rules.`;
+            msg = `${key}. Skipping checks until date-rules.json is fixed, or deleted to use the default Date rules. ` +
+                'Date rule commands are refused meanwhile.';
         }
     }
     if (!msg) {
@@ -700,7 +712,8 @@ async function sendStats(build, window) {
         logStep(`Stats not sent: cannot read the attempt log: ${err.message}`);
         return null;
     }
-    const text = build(records, {...window, reserve, cooldownHours, configHash: account.configHash});
+    const pause = await currentPause(window.now);
+    const text = build(records, {...window, reserve, cooldownHours, configHash: account.configHash, pause});
     logStep(text.replace(/\n/g, ' | '));
     await sendTelegramNotification(text);
     return text;
@@ -727,6 +740,312 @@ function scheduleStats() {
     scheduledTasks.push(cron.schedule(`5 ${settings.OPERATING_HOURS.end % 24} * * *`, run('Nightly summary', sendNightlySummary)));
 }
 
+// Pause: the Account's `paused` file. A Pause whose end time has
+// passed is removed here, once, with a message; null when not paused.
+async function currentPause(now = new Date()) {
+    const pause = pauseState.readPause(account.paths.paused, {log: logStep});
+    if (!pauseState.isExpired(pause, now)) return pause;
+    if (pauseState.clearPause(account.paths.paused)) {
+        const msg = `Pause for Account ${account.id} ended at ${pauseState.formatTime(pause.until)}. Checks run again.`;
+        logStep(msg);
+        await sendTelegramNotification(msg);
+    }
+    return null;
+}
+
+// The Check in progress, scheduled or /check, so the two never overlap.
+let running = null;
+
+async function runCheck(dryRun = false) {
+    while (running) await running.catch(() => {});
+    const current = process(dryRun);
+    running = current;
+    try {
+        return await current;
+    } finally {
+        if (running === current) running = null;
+    }
+}
+
+// When the main loop will next try a Check (null while paused), for /status.
+let nextCheckAt = null;
+// Ends a paused sleep early, so /resume takes effect at once.
+let wakePausedSleep = null;
+
+async function sleepMinutes(minutes, {paused = false} = {}) {
+    nextCheckAt = paused ? null : new Date(Date.now() + minutes * 60 * 1000);
+    if (!paused) return delay(minutes);
+    await new Promise(resolve => {
+        wakePausedSleep = resolve;
+        delay(minutes).then(resolve);
+    });
+    wakePausedSleep = null;
+}
+
+// One pass of the main loop: Pause, then Operating hours, then a Check and the sleep after it.
+async function loopIteration() {
+    if (heartbeat) heartbeat.beat();
+    const pause = await currentPause();
+    if (pause) {
+        logStep(`Account ${account.id} is ${pauseState.describePause(pause)}: no Check`);
+        // Wake up for the end of a timed Pause rather than one poll interval later.
+        const untilEnd = pause.until ? Math.max(0, (pause.until.getTime() - Date.now()) / 60000) : Infinity;
+        await sleepMinutes(Math.min(settings.NEXT_SCHEDULE_POLL_MIN, untilEnd), {paused: true});
+        return {paused: true};
+    }
+    if (!isWithinOperatingHours(settings.OPERATING_HOURS)) {
+        const hour = new Date().getHours();
+        logStep(`Outside operating hours (current hour: ${hour}). Sleeping for 30 minutes.`);
+        await sleepMinutes(30); // Sleep for 30 minutes and check again
+        return {outside: true};
+    }
+    nextCheckAt = null;
+    const result = await runCheck();
+    if (result && result.stop) return result;
+    logStep(`Sleeping for ${settings.NEXT_SCHEDULE_POLL_MIN} minutes`);
+    await sleepMinutes(settings.NEXT_SCHEDULE_POLL_MIN);
+    return result;
+}
+
+function describeNextCheck(pause) {
+    if (pause) return 'Next Check: none while paused';
+    if (running) return 'A Check is running now';
+    if (!nextCheckAt) return 'Next Check: unknown';
+    if (!isWithinOperatingHours(settings.OPERATING_HOURS, nextCheckAt)) {
+        return `Next Check: when Operating hours start (${String(settings.OPERATING_HOURS.start).padStart(2, '0')}:00)`;
+    }
+    return `Next Check: about ${format(nextCheckAt, 'HH:mm')}`;
+}
+
+function readLog() {
+    try {
+        return attemptState.readRecords({path: account.paths.attemptLog});
+    } catch (err) {
+        logStep(`Cannot read the attempt log: ${err.message}`);
+        return [];
+    }
+}
+
+// Telegram commands (commands.js). `target.config` is the Account the
+// command was routed to; with one Account it is always `account`.
+const commandActions = {
+    async pause(target, {args, by, now}) {
+        const {until} = pauseState.parsePauseArg(args.join(' '), now);
+        const pause = {since: now, until, by};
+        pauseState.writePause(target.config.paths.paused, pause);
+        logStep(`Account ${target.id} ${pauseState.describePause(pause)} by ${by || 'unknown'}`);
+        return `Account ${target.id} ${pauseState.describePause(pause)}. No Checks run ` +
+            (until ? 'until then; the Pause ends on its own.' : 'until /resume.') +
+            (running ? ' The Check running now will finish first.' : '');
+    },
+
+    async resume(target) {
+        if (!pauseState.clearPause(target.config.paths.paused)) return `Account ${target.id} is not paused.`;
+        logStep(`Account ${target.id} resumed`);
+        if (wakePausedSleep) wakePausedSleep();
+        return `Account ${target.id} resumed. Checks run again${isWithinOperatingHours(settings.OPERATING_HOURS) ? ' from now' : ' when Operating hours start'}.`;
+    },
+
+    async status(target, {now}) {
+        const pause = await currentPause(now);
+        const records = readLog();
+        const loginStop = failures.loginStopState(records, account.configHash);
+        const from = new Date(now.getTime() - 60 * 60 * 1000);
+        let rulesLine;
+        try {
+            rulesLine = dateRulesFile.summarizeRules(dateRulesFile.readDateRules(target.config.paths.dateRules).rules);
+        } catch (err) {
+            if (!(err instanceof dateRulesFile.DateRulesError)) throw err;
+            rulesLine = `Date rules: invalid (${err.message}); Checks are skipped`;
+        }
+        const legacyWarning = legacyDateRulesWarning(target.config);
+        return [
+            `Account ${target.id}: ${pause ? pauseState.describePause(pause) : 'running'}`,
+            describeNextCheck(pause),
+            rulesLine,
+            ...(legacyWarning ? [`Warning: ${legacyWarning}`] : []),
+            ...(loginStop.stopped ? [`Login stop since ${loginStop.since}: not logging in until the login in config.env changes`] : []),
+            '',
+            stats.hourlyStats(records, {from, to: now, now, reserve, cooldownHours, configHash: account.configHash, pause}),
+        ].join('\n');
+    },
+
+    // A Dry run now: allowed while paused and outside Operating hours, and it
+    // does not move the next scheduled Check. Its report comes from process(true).
+    async check(target, {now}) {
+        await reloadAccount();
+        const records = readLog();
+        const refusal = commands.checkRefusal({
+            running: Boolean(running),
+            loginStop: failures.loginStopState(records, account.configHash),
+            lastCheck: commands.lastCheckAt(records),
+            now,
+        });
+        if (refusal) return `/check ${refusal}`;
+        runCheck(true).then(result => {
+            if (!result || !(result.blocked || result.status === 'config-invalid' || result.status === 'login-stop')) return;
+            const why = result.reason === 'errors' ? 'the last 3 Checks failed within 30 min; try again later'
+                : result.reason === 'invalid-log' ? 'the attempt log is invalid'
+                : result.status === 'config-invalid' ? 'config.env or date-rules.json is invalid'
+                : 'Login stop';
+            return sendTelegramMessage(target.chatId, `Dry run not run: ${why}.`);
+        }).catch(err => logStep(`Dry run from /check failed: ${err.message}`));
+        return 'Dry run started. It never reschedules and does not count toward the Reschedule limit; the report follows.';
+    },
+
+    // Date rules (docs/adr/0005). Each change is written at once and applies from the next Check.
+    async exclude(target, {args, by, now}) {
+        const ranges = dateRuleArgs(args, '/exclude');
+        return changeDateRules(target, {by, now, command: `/exclude ${args.join(' ')}`}, (rules, today) => {
+            const {rules: next, past} = dateRulesFile.addExclusions(rules, ranges, today);
+            const current = ranges.filter(range => range.to >= today);
+            const warning = dateRulesFile.exclusionWarning(current, lastBookedDate());
+            return {rules: next, write: current.length > 0, lines: [
+                current.length ? `Excluded ${current.map(dateRulesFile.describeRange).join(', ')}. Applies from the next Check.`
+                    : 'Nothing to exclude: these dates have passed.',
+                ...(past.length && current.length ? [`Ignored (already passed): ${past.map(dateRulesFile.describeRange).join(', ')}.`] : []),
+                ...(warning ? [warning] : []),
+            ]};
+        });
+    },
+
+    async include(target, {args, by, now}) {
+        const ranges = dateRuleArgs(args, '/include');
+        const list = ranges.map(dateRulesFile.describeRange).join(', ');
+        return changeDateRules(target, {by, now, command: `/include ${args.join(' ')}`}, (rules, today) => {
+            const {rules: next, removed} = dateRulesFile.removeExclusions(rules, ranges, today);
+            if (!removed) return {rules, write: false, lines: [`Nothing to remove: ${list} is not in the Excluded dates.`]};
+            return {rules: next, lines: [`Removed ${list} from the Excluded dates. Applies from the next Check.`]};
+        });
+    },
+
+    async excluded(target) {
+        const rules = readRulesForCommand(target);
+        if (typeof rules === 'string') return rules;
+        return `Excluded dates: ${dateRulesFile.describeExcluded(rules)}`;
+    },
+
+    async rules(target) {
+        const rules = readRulesForCommand(target);
+        if (typeof rules === 'string') return rules;
+        return dateRulesFile.describeRules(rules);
+    },
+
+    async before(target, {args, by, now}) {
+        if (args.length !== 1) throw new dateRulesFile.RuleArgError('Use /before YYYY-MM-DD (only dates before it), or /before none for no limit.');
+        const notifyBefore = dateRulesFile.parseBefore(args[0], isoDay(now));
+        return changeDateRules(target, {by, now, command: `/before ${args[0]}`}, rules => {
+            const note = dateRulesFile.beforeNote(notifyBefore, lastBookedDate());
+            return {rules: {...rules, notifyBefore}, lines: [
+                notifyBefore ? `Only dates before ${notifyBefore} now qualify. Applies from the next Check.`
+                    : 'No latest date now: only the Booked appointment limits. Applies from the next Check.',
+                ...(note ? [note] : []),
+            ]};
+        });
+    },
+
+    async mindays(target, {args, by, now}) {
+        if (args.length !== 1) throw new dateRulesFile.RuleArgError(`Use /mindays N, a whole number of days from 0 to ${dateRulesFile.MAX_MINDAYS}.`);
+        const earliestDateShift = dateRulesFile.parseMinDays(args[0]);
+        return changeDateRules(target, {by, now, command: `/mindays ${args[0]}`}, rules => ({
+            rules: {...rules, earliestDateShift},
+            lines: [`Dates must now be at least ${earliestDateShift} day${earliestDateShift === 1 ? '' : 's'} from today. Applies from the next Check.`],
+        }));
+    },
+};
+
+// The Booked appointment as last recorded in the attempt log (ISO date), or null.
+function lastBookedDate() {
+    const records = readLog();
+    for (let i = records.length - 1; i >= 0; i--) {
+        if (records[i].bookedDate) return records[i].bookedDate;
+    }
+    return null;
+}
+
+// "/exclude 2027-01-10, 2027-01-12..2027-01-14" (commas and/or spaces) -> [{from, to}].
+function dateRuleArgs(args, command) {
+    const text = args.join(',').split(',').map(item => item.trim()).filter(Boolean).join(',');
+    if (!text) throw new dateRulesFile.RuleArgError(`Use ${command} YYYY-MM-DD or ${command} YYYY-MM-DD..YYYY-MM-DD; several may be comma-separated.`);
+    return dateRulesFile.parseDateList(text);
+}
+
+// The current rules, or the reply text when date-rules.json is invalid.
+function readRulesForCommand(target) {
+    try {
+        return dateRulesFile.readDateRules(target.config.paths.dateRules).rules;
+    } catch (err) {
+        if (!(err instanceof dateRulesFile.DateRulesError)) throw err;
+        return `The Date rules cannot be read: ${err.message}. Checks are skipped until the file is fixed or deleted.`;
+    }
+}
+
+// Reads the file, applies change(rules, today) -> {rules, lines, write}, writes
+// it (pruning ended ranges) unless write is false, and replies with the rules.
+// An invalid file is never overwritten (fail closed, docs/adr/0005).
+function changeDateRules(target, {by, now, command}, change) {
+    const file = target.config.paths.dateRules;
+    let current;
+    try {
+        current = dateRulesFile.readDateRules(file).rules;
+    } catch (err) {
+        if (!(err instanceof dateRulesFile.DateRulesError)) throw err;
+        return `Not changed: ${err.message}. Fix date-rules.json or delete it (the defaults then apply), then try again.`;
+    }
+    const today = isoDay(now);
+    const result = change(current, today);
+    let rules = current;
+    if (result.write !== false) {
+        rules = {...result.rules, excludedDates: dateRulesFile.normalizeRanges(result.rules.excludedDates, today),
+            updatedAt: now.toISOString(), updatedBy: by || null};
+        dateRulesFile.writeDateRules(file, rules);
+        logStep(`Account ${target.id}: Date rules changed by ${by || 'unknown'} (${command.trim()}): ${dateRulesFile.summarizeRules(rules)}`);
+    }
+    return [...result.lines, '', dateRulesFile.describeRules(rules)].join('\n');
+}
+
+let poller = null;
+
+// Long polling for commands, main loop only (never --dry-run or --capture-limit).
+function startCommands() {
+    if (!settings.TELEGRAM_COMMANDS) {
+        logStep('Telegram commands are off (TELEGRAM_COMMANDS=off)');
+        return null;
+    }
+    const getUpdates = createUpdatesClient();
+    if (!getUpdates) {
+        logStep('Telegram commands are off: NOTIFY_TG_TOKEN is not set');
+        return null;
+    }
+    const handle = commands.createCommandHandler({
+        accounts: () => [{id: account.id, chatId: account.NOTIFY_TG_CHAT_ID, config: account}],
+        actions: commandActions,
+        reply: sendTelegramMessage,
+        log: logStep,
+    });
+    poller = createPoller({
+        getUpdates,
+        onMessage: handle,
+        log: logStep,
+        onConflict: () => sendTelegramNotification('Telegram commands stopped: another instance is polling this bot token ' +
+            '(409 Conflict). Checks continue here. Stop the other instance, then restart this bot to get commands back.'),
+    });
+    poller.start();
+    logStep('Telegram commands on: polling for /pause, /resume, /status, /check and the Date rule commands');
+    return poller;
+}
+
+// After a restart the bot stays paused; the startup message says so.
+async function announcePause() {
+    const pause = await currentPause();
+    if (!pause) return null;
+    const msg = `Bot started. Account ${account.id} is ${pauseState.describePause(pause)}: no Checks until ` +
+        `${pause.until ? 'then' : '/resume'}. /check still runs a Dry run.`;
+    logStep(msg);
+    await sendTelegramNotification(msg);
+    return msg;
+}
+
 let heartbeat = null;
 let stopWatchdog = () => {};
 let shuttingDown = false;
@@ -739,6 +1058,7 @@ async function shutdown(signal) {
     shuttingDown = true;
     logStep(`Received ${signal}, shutting down`);
     stopWatchdog();
+    if (poller) poller.stop();
     for (const task of scheduledTasks) task.stop();
     const closing = Promise.allSettled([...openBrowsers].map(browser => browser.close()));
     await Promise.race([closing, new Promise(resolve => setTimeout(resolve, 10 * 1000))]);
@@ -781,21 +1101,15 @@ async function main() {
         }
         scheduleStats();
         startHeartbeat();
+        await announcePause();
+        startCommands();
         while (true) {
-            heartbeat.beat();
-            if (!isWithinOperatingHours(settings.OPERATING_HOURS)) {
-                logStep(`Outside operating hours (current hour: ${new Date().getHours()}). Sleeping for 30 minutes.`);
-                await delay(30);
-                continue;
-            }
-            const result = await process();
+            const result = await loopIteration();
             if (result && result.stop) {
                 // The invalid-log alert was sent by the check itself.
                 for (const task of scheduledTasks) task.stop();
                 await idleUntilRestart();
             }
-            logStep(`Sleeping for ${settings.NEXT_SCHEDULE_POLL_MIN} minutes`);
-            await delay(settings.NEXT_SCHEDULE_POLL_MIN);
         }
     } catch (err) {
         console.error(err);
@@ -838,4 +1152,5 @@ function safeJsonParse(jsonString) {
 
 if (require.main === module) main();
 
-module.exports = {start, process, reschedule, captureLimit, sendHourlyStats, sendNightlySummary};
+module.exports = {start, process, reschedule, captureLimit, sendHourlyStats, sendNightlySummary,
+    loopIteration, commandActions, startCommands, announcePause, currentPause};

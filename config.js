@@ -33,6 +33,14 @@ function number(env, key, fallback) {
     return value;
 }
 
+// Telegram commands are on unless TELEGRAM_COMMANDS=off.
+function telegramCommands(value) {
+    const text = String(value === undefined ? '' : value).trim().toLowerCase();
+    if (text === '' || text === 'on') return true;
+    if (text === 'off') return false;
+    throw new ConfigError(`TELEGRAM_COMMANDS must be on or off, got "${value}"`);
+}
+
 function dataPaths(dataDir) {
     return {dataDir, accounts: path.join(dataDir, 'accounts'), state: path.join(dataDir, 'state')};
 }
@@ -55,6 +63,7 @@ function loadSettings(env = process.env) {
         OPERATING_HOURS: operatingHours,
         NEXT_SCHEDULE_POLL_MIN: number(env, 'NEXT_SCHEDULE_POLL_MIN', 15),
         TRACE_KEEP: number(env, 'TRACE_KEEP', 200),
+        TELEGRAM_COMMANDS: telegramCommands(env.TELEGRAM_COMMANDS),
         NOTIFY_TG_TOKEN: env.NOTIFY_TG_TOKEN,
         RESERVE: env.RESERVE,
         RESCHEDULE_COOLDOWN_HOURS: env.RESCHEDULE_COOLDOWN_HOURS,
@@ -95,6 +104,7 @@ function accountPaths(dir) {
         datesCsv: path.join(dir, 'dates.csv'),
         traces: path.join(dir, 'traces'),
         screenshots: path.join(dir, 'screenshots'),
+        paused: path.join(dir, 'paused'),
         dateRules: path.join(dir, 'date-rules.json'),
     };
 }
