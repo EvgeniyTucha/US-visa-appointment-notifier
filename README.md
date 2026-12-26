@@ -66,3 +66,5 @@ You can create a free account with <https://www.mailgun.com/> which should be su
 - with latest portal updates new module is required, run
   `npm install puppeteer-extra puppeteer-extra-plugin-stealth node-telegram-bot-api`
 - start the process with `npm start`
+- `npm run dry-run` does one check that changes nothing: it reports the earliest date, its times, the remaining reschedule attempts and whether the bot would reschedule, and opens the reschedule form without submitting it
+- the portal allows 3 reschedules per appointment and then locks it. The bot reads the remaining count on every check and never spends the last `RESERVE` (default 1) attempts itself; then it only notifies you about earlier dates. Each check is logged to `attempt-log.jsonl`; after booking a new appointment run `npm run reset-cap`. See [docs/adr/0001-reschedule-cap-policy.md](docs/adr/0001-reschedule-cap-policy.md)

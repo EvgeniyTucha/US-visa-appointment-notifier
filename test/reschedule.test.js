@@ -1,49 +1,77 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const Module = require('node:module');
 
 // Loads index.js with fake dependencies and a fake page that plays the portal.
-// options.warning: /appointment shows the Scheduling Limit Warning first.
-// options.bookedAfter: the booked date the account page shows after the POST.
-function setup(options = {}) {
-    const calls = {urls: [], headers: [], posts: [], messages: [], logs: []};
+// options.warning: /appointment shows the Scheduling Limit Warning (default true).
+// options.remaining: the count on the warning (default 3; null = unreadable).
+// options.booked / options.bookedAfter: booked date before / after the POST.
+// options.dates / options.times: the days.json and times.json answers.
+function setup(t, options = {}) {
+    const dir = fs.mkdtempSync(path.join(__dirname, 'reschedule-'));
+    t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+    const attemptLog = path.join(dir, 'attempt-log.jsonl');
+    const warning = options.warning !== false;
+    const calls = {urls: [], headers: [], posts: [], messages: [], screenshots: [], logs: []};
     let url;
+    let posted = false;
+    const field = {type: async () => {}, click: async () => {}};
     const form = {
         $eval: async selector => `value-of-${/name="([^"]+)"/.exec(selector)[1]}`,
         evaluate: async () => 'https://portal/appointment',
     };
     const page = {
         goto: async value => { url = value; calls.urls.push(value); },
+        setUserAgent: async () => {},
+        waitForNavigation: async () => {},
         setExtraHTTPHeaders: async value => calls.headers.push(value),
         $: async selector => {
+            if (selector === 'form#sign_in_form') return {$: async () => field};
             assert.equal(selector, 'form#appointment-form');
             if (options.formMissing) return null;
-            if (options.warning && !url.includes('confirmed_limit_message=1')) return null;
+            if (warning && !url.includes('confirmed_limit_message=1')) return null;
             return form;
         },
         evaluate: async (fn, ...args) => {
             const source = fn.toString();
-            if (source.includes('remaining attempt')) return 2;
+            if (source.includes('remaining attempt')) return options.remaining === undefined ? 3 : options.remaining;
             if (source.includes('fetch(')) {
+                posted = true;
                 calls.posts.push({action: args[0], formData: args[1]});
                 return {status: 200, ok: true, redirected: true, url: 'done'};
             }
-            if (url === 'base') return options.bookedAfter || '1 April, 2030, 10:00';
+            if (url === 'login') return options.booked || '1 June, 2030, 10:00';
+            if (url === 'base') return posted ? (options.bookedAfter || '1 April, 2030, 10:00') : (options.booked || '1 June, 2030, 10:00');
+            if (url === 'days') return JSON.stringify((options.dates || ['2030-04-01']).map(date => ({date})));
+            if (url.startsWith('times?')) return JSON.stringify({available_times: options.times || ['09:00']});
             throw new Error('Unexpected page evaluation on ' + url);
         },
+        close: async () => {},
     };
+    const browser = {newPage: async () => page, close: async () => {}};
     const replacements = {
-        'puppeteer-extra': {use: () => {}},
+        'puppeteer-extra': {use: () => {}, launch: async () => browser},
+        'puppeteer-extra-plugin-stealth': () => () => {},
+        'fs': {appendFile: (file, row, cb) => cb(null)},
         './utils': {delay: async () => {}, logStep: msg => calls.logs.push(msg)},
         './notifier': {
             sendTelegramNotification: async msg => calls.messages.push(msg),
-            sendTelegramScreenshot: async () => {},
+            sendTelegramScreenshot: async (p, name) => calls.screenshots.push(name),
             sendTelegramScreenshotSecure: async () => {},
         },
         './cronJob': {},
         './config': {
-            siteInfo: {APPOINTMENTS_URL: 'appointment', BASE_DATA_URL: 'base'},
+            siteInfo: {LOGIN_URL: 'login', APPOINTMENTS_JSON_URL: 'days', AVAILABLE_TIMES_URL: 'times', APPOINTMENTS_URL: 'appointment', BASE_DATA_URL: 'base', FACILITY_ID: '95'},
+            loginCred: {EMAIL: 'test', PASSWORD: 'test'},
+            MAX_NUMBER_OF_POLL: 15,
+            NOTIFY_ON_DATE_BEFORE: '2031-01-01',
+            EARLIEST_DATE_SHIFT: 2,
             OPERATING_HOURS: {start: 0, end: 24},
+            RESERVE: 1,
+            RESCHEDULE_COOLDOWN_HOURS: 12,
+            ATTEMPT_LOG: attemptLog,
         },
     };
     const originalLoad = Module._load;
@@ -54,7 +82,10 @@ function setup(options = {}) {
         return originalLoad.apply(this, arguments);
     };
     try {
-        return {app: require('../index'), calls, page};
+        const log = () => fs.existsSync(attemptLog)
+            ? fs.readFileSync(attemptLog, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line))
+            : [];
+        return {app: require('../index'), calls, page, log, attemptLog};
     } finally {
         Module._load = originalLoad;
         delete require.cache[indexPath];
@@ -63,14 +94,13 @@ function setup(options = {}) {
 
 const date = new Date(2030, 3, 1);
 
-test('follows the Scheduling Limit Warning Continue link and posts the form', async () => {
-    const {app, calls, page} = setup({warning: true});
+test('reschedule follows the Scheduling Limit Warning Continue link and posts the form', async t => {
+    const {app, calls, page} = setup(t);
     await app.reschedule(page, date, '09:00', '95');
     assert.deepEqual(calls.urls, ['appointment', 'appointment?confirmed_limit_message=1&commit=Continue', 'base']);
     assert.deepEqual(calls.headers[0], {}, 'the HTML pages are opened without the JSON/XHR headers');
-    assert.ok(calls.logs.some(line => line.includes('remaining attempts: 2')));
-    assert.equal(calls.posts.length, 1);
-    assert.deepEqual(calls.posts[0], {
+    assert.ok(calls.logs.some(line => line.includes('remaining attempts: 3')));
+    assert.deepEqual(calls.posts, [{
         action: 'https://portal/appointment',
         formData: {
             authenticity_token: 'value-of-authenticity_token',
@@ -81,26 +111,82 @@ test('follows the Scheduling Limit Warning Continue link and posts the form', as
             'appointments[consulate_appointment][time]': '09:00',
             commit: 'Reschedule',
         },
-    });
+    }]);
     assert.match(calls.messages[0], /Rescheduled Successfully! 2030-04-01 09:00/);
 });
 
-test('posts straight away when the form is shown without the warning', async () => {
-    const {app, calls, page} = setup();
+test('reschedule posts straight away when the form is shown without the warning', async t => {
+    const {app, calls, page} = setup(t, {warning: false});
     await app.reschedule(page, date, '09:00', '95');
     assert.deepEqual(calls.urls, ['appointment', 'base']);
     assert.equal(calls.posts.length, 1);
 });
 
-test('reports a failure with the response status when the booked date did not change', async () => {
-    const {app, calls, page} = setup({warning: true, bookedAfter: '2 May, 2030, 10:00'});
-    await app.reschedule(page, date, '09:00', '95');
+test('reschedule alerts once and rethrows when the booked date did not change', async t => {
+    const {app, calls, page} = setup(t, {bookedAfter: '2 May, 2030, 10:00'});
+    const error = await app.reschedule(page, date, '09:00', '95').then(() => null, err => err);
+    assert.match(error.message, /not confirmed/);
+    assert.equal(error.alerted, true);
     assert.match(calls.messages[0], /Reschedule Failed\. 2030-04-01 09:00\. Status: 200/);
 });
 
-test('does not post when the form is missing even after the warning', async () => {
-    const {app, calls, page} = setup({formMissing: true});
-    await app.reschedule(page, date, '09:00', '95');
+test('reschedule does not post when the form is missing or the count changed', async t => {
+    const missing = setup(t, {formMissing: true});
+    await assert.rejects(missing.app.reschedule(missing.page, date, '09:00', '95'), /Reschedule form not found/);
+    assert.equal(missing.calls.posts.length, 0);
+    const changed = setup(t, {remaining: 2});
+    await assert.rejects(changed.app.reschedule(changed.page, date, '09:00', '95', () => {}, {expectedRemaining: 3}), /changed from 3 to 2/);
+    assert.equal(changed.calls.posts.length, 0);
+});
+
+test('a check reschedules while more than the Reserve remains and logs it', async t => {
+    const {app, calls, log} = setup(t);
+    assert.deepEqual(await app.process(), {status: 'rescheduled'});
+    assert.equal(calls.posts.length, 1);
+    assert.deepEqual(log().map(r => [r.status, r.remaining, r.bookedDate, r.closestDate]),
+        [['rescheduled', 3, '2030-04-01', '2030-04-01']]);
+});
+
+test('only the Reserve left: notify-only, once per new earlier date', async t => {
+    const first = setup(t, {remaining: 1});
+    assert.deepEqual(await first.app.process(), {status: 'no-slots'});
+    assert.equal(first.calls.posts.length, 0);
+    assert.match(first.calls.messages.join('\n'), /Earlier date available: 2030-04-01.*only the Reserve is left/);
+    assert.equal(first.log()[0].alertedDate, '2030-04-01');
+
+    const again = setup(t, {remaining: 1});
+    fs.copyFileSync(first.attemptLog, again.attemptLog);
+    await again.app.process();
+    assert.deepEqual(again.calls.messages, [], 'the same date is not alerted twice');
+});
+
+test('an unreadable count fails closed', async t => {
+    const {app, calls} = setup(t, {remaining: null});
+    await app.process();
     assert.equal(calls.posts.length, 0);
-    assert.match(calls.messages[0], /Reschedule form not found after the Scheduling Limit Warning/);
+    assert.match(calls.messages.join('\n'), /Could not read the remaining reschedule attempts/);
+});
+
+test('a POST that is not confirmed is logged as unconfirmed and alerted once', async t => {
+    const {app, calls, log} = setup(t, {bookedAfter: '1 June, 2030, 10:00'});
+    assert.deepEqual(await app.process(), {status: 'unconfirmed'});
+    assert.equal(log()[0].status, 'unconfirmed');
+    assert.equal(calls.messages.filter(msg => msg.startsWith('Huston we have a problem:')).length, 0, 'no second alert');
+});
+
+test('a dry run reports the cap decision, opens the form and never posts', async t => {
+    const {app, calls, log} = setup(t, {remaining: 1});
+    assert.deepEqual(await app.process(true), {status: 'dry-run'});
+    assert.equal(calls.posts.length, 0);
+    assert.match(calls.messages[0], /Dry run successful: earliest available date 2030-04-01; available times: 09:00\. No appointment was changed\. Remaining attempts: 1, Reserve: 1; the bot would not reschedule \(only the Reserve is left\)/);
+    assert.ok(calls.urls.includes('appointment?confirmed_limit_message=1&commit=Continue'));
+    assert.deepEqual(log().map(r => r.status), ['dry-run']);
+    assert.equal(log()[0].remaining, undefined, 'dry runs record no cap fields');
+});
+
+test('an invalid attempt log stops checks before the browser opens', async t => {
+    const {app, calls, attemptLog} = setup(t);
+    fs.writeFileSync(attemptLog, 'not json\n');
+    assert.deepEqual(await app.process(), {blocked: true, reason: 'invalid-log', stop: true});
+    assert.deepEqual(calls.urls, []);
 });
