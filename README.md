@@ -57,9 +57,23 @@ Two files (see [docs/adr/0003-per-account-config-folder.md](docs/adr/0003-per-ac
   ```
   Each check takes the earliest available date that is not excluded, at least `earliestDateShift` days from today, before your booked appointment − 2 days and before `notifyBefore` (`null`: no limit), and fetches times only for that date ([docs/adr/0002-date-selection-and-excluded-dates.md](docs/adr/0002-date-selection-and-excluded-dates.md)). Without the file: no exclusions, no latest date, 2 days.
 
-Everything the bot writes for the Account (`attempt-log.jsonl`, `dates.csv`, `screenshots/`) lives next to its `config.env`.
+Everything the bot writes for the Account (`attempt-log.jsonl`, `dates.csv`, `traces/`, `captures/`, `screenshots/`) lives next to its `config.env`.
 
 **Upgrading from the single `.env`:** move `EMAIL`, `PASSWORD`, `COUNTRY_CODE`, `SCHEDULE_ID`, `FACILITY_ID`, `NOTIFY_ON_DATE_BEFORE`, `EARLIEST_DATE_SHIFT` and `NOTIFY_TG_CHAT_ID` from `.env` into the Account's `config.env`. On the first start `NOTIFY_ON_DATE_BEFORE` and `EARLIEST_DATE_SHIFT` are copied from there into `date-rules.json`; delete them from `config.env` afterwards. On the first start an old `attempt-log.jsonl` or `dates.csv` in the app directory is moved into the Account folder.
+
+### Reschedule-limit capture
+
+```powershell
+npm run capture-limit
+```
+
+Signs in once and opens the account, continue-actions and appointment pages, then the reschedule form behind the "Scheduling Limit Warning" (the same GET its Continue button sends), with plain page loads only: no form is submitted, nothing is sent to Telegram, and the attempt log is not touched. It writes `captures/limit-<timestamp>.json` in the Account folder with each page's URL, headings, any text mentioning remaining attempts, limits or rescheduling, and its form fields. Emails, long numbers and form values (other than `confirmed_limit_message`, `use_consulate_appointment_capacity`, `utf8`, `_method`, `commit`) are redacted, but names can't be detected automatically, so review the file before sharing it.
+
+### Diagnostic traces
+
+Every check that tries to reschedule, ends in an error, or is a dry run saves a trace to `traces/<start time>-<outcome>.json` in the Account folder (`rescheduled`, `error` or `dry-run`). Ordinary checks with no eligible slot save nothing. A trace lists, in order: the portal pages and JSON requests the bot made with their status codes and redirects, the earliest date and times found, the remaining attempts shown on the Scheduling Limit Warning, the fields and target of the reschedule POST and the portal's response, the booked date read back afterwards, any error with its stack, and redacted snapshots (headings, limit text, form fields) of the appointment pages and of whatever page was open when an error happened.
+
+Traces use the same redaction as the limit capture (emails, long numbers and form values hidden) and are git-ignored, but review one before sharing it. Set `TRACE_KEEP` (default 200) to change how many of the newest are kept per Account.
 
 ### MailGun config values
 

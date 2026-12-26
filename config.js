@@ -54,6 +54,7 @@ function loadSettings(env = process.env) {
         STATE_DIR: dataPaths(dataDir).state,
         OPERATING_HOURS: operatingHours,
         NEXT_SCHEDULE_POLL_MIN: number(env, 'NEXT_SCHEDULE_POLL_MIN', 15),
+        TRACE_KEEP: number(env, 'TRACE_KEEP', 200),
         NOTIFY_TG_TOKEN: env.NOTIFY_TG_TOKEN,
         RESERVE: env.RESERVE,
         RESCHEDULE_COOLDOWN_HOURS: env.RESCHEDULE_COOLDOWN_HOURS,
@@ -92,6 +93,7 @@ function accountPaths(dir) {
         config: path.join(dir, 'config.env'),
         attemptLog: path.join(dir, 'attempt-log.jsonl'),
         datesCsv: path.join(dir, 'dates.csv'),
+        traces: path.join(dir, 'traces'),
         screenshots: path.join(dir, 'screenshots'),
         dateRules: path.join(dir, 'date-rules.json'),
     };

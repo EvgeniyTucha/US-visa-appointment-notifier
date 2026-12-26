@@ -4,6 +4,7 @@ require('dotenv').config();
 const dateFormat = 'yyyy-MM-dd';
 const cron = require('node-cron');
 const fs = require('fs');
+const path = require('path');
 const {execSync} = require('child_process');
 
 const {delay, logStep, debug} = require('./utils');
@@ -15,6 +16,8 @@ const config = require('./config');
 const dataFolder = require('./data-folder');
 const failures = require('./failures');
 const stats = require('./stats');
+const limitCapture = require('./limit-capture');
+const {createTrace, noopTrace} = require('./trace');
 const {selectCandidateDate, describeSelection, describeSkipped} = require('./date-selection');
 const dateRulesFile = require('./date-rules');
 
@@ -227,6 +230,10 @@ async function postRequestForReschedule(page, action, formData) {
     }, action, formData);
 }
 
+function portalHost() {
+    try { return new URL(siteInfo.LOGIN_URL).hostname; } catch (e) { return null; }
+}
+
 // The portal puts a "Scheduling Limit Warning" page in front of the reschedule
 // form; its Continue button is a GET with confirmed_limit_message=1.
 const CONFIRMED_APPOINTMENTS_URL = () => `${siteInfo.APPOINTMENTS_URL}?confirmed_limit_message=1&commit=Continue`;
@@ -234,13 +241,15 @@ const CONFIRMED_APPOINTMENTS_URL = () => `${siteInfo.APPOINTMENTS_URL}?confirmed
 // Opens /appointment, which shows the Scheduling Limit Warning with the portal's
 // remaining-count. Reading it spends nothing. remaining is null when the warning
 // or its count is missing (the cap policy then fails closed).
-async function readLimitWarning(page) {
+async function readLimitWarning(page, trace, label = 'appointment') {
     // Drop the JSON/XHR headers left by the date lookups: these are HTML pages.
     await page.setExtraHTTPHeaders({});
     await page.goto(siteInfo.APPOINTMENTS_URL);
+    await trace.snapshot(page, label);
     const form = await page.$('form#appointment-form');
     if (form) {
         logStep('Scheduling Limit Warning not shown, remaining attempts unknown');
+        trace.event('limit-warning', {remaining: null, shown: false});
         return {form, remaining: null};
     }
     const remaining = await page.evaluate(() => {
@@ -248,13 +257,15 @@ async function readLimitWarning(page) {
         return match ? Number(match[1]) : null;
     });
     logStep(`Scheduling Limit Warning shown, remaining attempts: ${remaining}`);
+    trace.event('limit-warning', {remaining});
     return {form: null, remaining};
 }
 
-async function openRescheduleForm(page) {
-    let {form, remaining} = await readLimitWarning(page);
+async function openRescheduleForm(page, trace) {
+    let {form, remaining} = await readLimitWarning(page, trace);
     if (!form) {
         await page.goto(CONFIRMED_APPOINTMENTS_URL());
+        await trace.snapshot(page, 'appointment_confirmed');
         form = await page.$('form#appointment-form');
     }
     if (!form) throw new ApplicationError('Reschedule form not found after the Scheduling Limit Warning');
@@ -264,14 +275,14 @@ async function openRescheduleForm(page) {
 // guard.expectedRemaining: the count this check's cap decision was based on; the
 // POST is only sent if the portal still shows exactly that. guard.onPosted runs
 // right before the POST, so a later failure is recorded as unconfirmed.
-// Errors are alerted here (with a screenshot), marked `alerted` and rethrown.
-async function reschedule(page, earliestDateAvailable, appointment_time, facility_id, onConfirmed = () => {}, guard = {}) {
+async function reschedule(page, earliestDateAvailable, appointment_time, facility_id, onConfirmed = () => {}, guard = {}, trace = noopTrace) {
     const now = new Date();
     const formattedNowDate = format(now, dateFormat);
     const dateAsStr = format(earliestDateAvailable, dateFormat);
     logStep(`Starting Reschedule for the (${dateAsStr} ${appointment_time})`);
+    trace.event('reschedule-start', {date: dateAsStr, time: appointment_time});
     try {
-        const {form, remaining} = await openRescheduleForm(page);
+        const {form, remaining} = await openRescheduleForm(page, trace);
         if (guard.expectedRemaining !== undefined && remaining !== guard.expectedRemaining) {
             throw new ApplicationError(`Remaining attempts changed from ${guard.expectedRemaining} to ${remaining} before the reschedule; not submitting`, 'unexpected');
         }
@@ -287,13 +298,22 @@ async function reschedule(page, earliestDateAvailable, appointment_time, facilit
             "appointments[consulate_appointment][time]": appointment_time,
             "commit": "Reschedule",
         };
+        trace.event('reschedule-post', {
+            action,
+            confirmed_limit_message: formData.confirmed_limit_message,
+            use_consulate_appointment_capacity: formData.use_consulate_appointment_capacity,
+            date: dateAsStr,
+            time: appointment_time,
+        });
 
         if (guard.onPosted) guard.onPosted();
         const response = await postRequestForReschedule(page, action, formData);
+        trace.event('reschedule-response', response || {});
 
         const bookedDate = await getMainPageDetails(page);
         const bookedDateStr = format(bookedDate, dateFormat)
         logStep(`Booked date: ${bookedDateStr} vs earliest date: ${dateAsStr}`)
+        trace.event('reschedule-verify', {bookedDate: bookedDateStr, requestedDate: dateAsStr});
         if (bookedDateStr === dateAsStr) {
             onConfirmed(bookedDateStr);
             const msg = `Rescheduled Successfully! ${dateAsStr} ${appointment_time}`;
@@ -310,7 +330,7 @@ async function reschedule(page, earliestDateAvailable, appointment_time, facilit
         console.error('Error during reschedule:', error);
         await sendTelegramNotification(`Huston we have a problem during ALT rescheduling: ${error}`);
         await sendTelegramScreenshot(page, `error_alt_reschedule_on_date_${formattedNowDate}`);
-        // Already alerted: the check's own error handling must not alert again.
+        // Already alerted: the check's failure handling must not alert again.
         if (error && typeof error === 'object') error.alerted = true;
         throw error;
     }
@@ -370,6 +390,11 @@ const checkForAvailableTimes = async (page, earliestDateStr) => {
 // One check. With dryRun it reports what it found and what the cap would allow,
 // walks the reschedule path up to (not including) the POST, and changes nothing.
 // Returns {status}, or {stop: true, reason} when checks must stop.
+const launchBrowser = () => puppeteer.launch(!settings.IS_PROD ? {headless: false} : {
+    headless: true,
+    args: ['--no-sandbox', '--disable-setuid-sandbox']
+});
+
 const process = async (dryRun = false) => {
     if (!await reloadAccount()) return {status: 'config-invalid'};
     const logOptions = {path: account.paths.attemptLog};
@@ -385,6 +410,9 @@ const process = async (dryRun = false) => {
         return {...guard, stop: true};
     }
     if (!await loginStopAllows(logOptions)) return {status: 'login-stop'};
+    // Diagnostic trace (trace.js): saved only for errors, reschedules and dry runs.
+    const trace = createTrace({dir: account.paths.traces, keep: settings.TRACE_KEEP});
+    trace.event('check-start', {dryRun});
 
     let browser;
     let page;
@@ -400,10 +428,7 @@ const process = async (dryRun = false) => {
     try {
         const StealthPlugin = require('puppeteer-extra-plugin-stealth');
         puppeteer.use(StealthPlugin());
-        browser = await puppeteer.launch(!settings.IS_PROD ? {headless: false} : {
-            headless: true,
-            args: ['--no-sandbox', '--disable-setuid-sandbox']
-        });
+        browser = await launchBrowser();
         for (let i = 0; i < 3; i++) {
             try {
                 page = await browser.newPage();
@@ -416,15 +441,19 @@ const process = async (dryRun = false) => {
         if (!page) {
             throw new Error("Failed to open new page after 3 attempts");
         }
+        trace.attachPage(page, portalHost());
 
         const bookedDate = await loginAndFetchActiveBookingDate(page);
         const bookedDateStr = format(bookedDate, dateFormat);
         const activeAppointmentDate = comparisonThreshold(bookedDate);
+        trace.event('logged-in', {bookedDateMinus2Days: activeAppointmentDate});
 
         // Reschedule cap (docs/adr/0001): read the portal count every check.
-        const {remaining} = await readLimitWarning(page);
+        const {remaining} = await readLimitWarning(page, trace, 'limit-check');
         const cap = rescheduleCap.assess(attemptState.readRecords(logOptions),
             {remaining, bookedDate: bookedDateStr}, {now, reserve, cooldownHours});
+        trace.event('cap', {remaining, effectiveRemaining: cap.effectiveRemaining, logSpent: cap.logSpent,
+            canReschedule: cap.canReschedule, reason: cap.reason, reconcile: cap.reconcile});
         const capSummary = `Remaining attempts: ${remaining === null ? 'unknown' : remaining}` +
             (cap.effectiveRemaining !== null && cap.effectiveRemaining !== remaining ? ` (${cap.effectiveRemaining} by the log)` : '') +
             `, Reserve: ${reserve}`;
@@ -452,6 +481,7 @@ const process = async (dryRun = false) => {
         });
         const candidate = selection.date;
         logStep(describeSelection(selection));
+        trace.event('selection', {earliest: selection.earliest, candidate, skipped: selection.skipped});
         if (!dryRun) {
             entry.earliestDate = selection.earliest;
             entry.candidateDate = candidate;
@@ -464,10 +494,12 @@ const process = async (dryRun = false) => {
                 availability.closestTime = [...availableTimes].sort()[0];
             }
         }
+        trace.event('availability', {...availability, times: availableTimes || []});
         if (dryRun) {
+            trace.keep();
             // Walk the same path a real reschedule takes, up to (not including) the POST,
             // whether or not dates are available.
-            await openRescheduleForm(page);
+            await openRescheduleForm(page, trace);
             const capLine = `${capSummary}; the bot ${capDecision}.`;
             const skippedText = describeSkipped(selection.skipped);
             if (!selection.earliest) {
@@ -497,11 +529,12 @@ const process = async (dryRun = false) => {
             writeDateToFile(now, candidate, availableTimes).catch(console.error);
 
             if (cap.canReschedule) {
+                trace.keep();
                 await reschedule(page, parseISO(candidate), availableTimes[0], siteInfo.FACILITY_ID, newBookedDate => {
                     status = 'rescheduled';
                     attemptState.appendAttempt(status, {...logOptions, availability, ...entry, bookedDate: newBookedDate});
                     recorded = true;
-                }, {expectedRemaining: remaining, onPosted: () => { posted = true; }});
+                }, {expectedRemaining: remaining, onPosted: () => { posted = true; }}, trace);
             } else if (!cap.alertedDate || candidate < cap.alertedDate) {
                 // Notify-only mode: tell the human, once per new earlier Candidate date.
                 const msg = `Earlier date available: ${candidate} (times: ${availableTimes.join(', ')}). ` +
@@ -516,6 +549,9 @@ const process = async (dryRun = false) => {
         // A POST that was sent but not confirmed counts as spent (unconfirmed) until the portal says otherwise.
         if (status !== 'rescheduled') status = posted ? 'unconfirmed' : 'error';
         console.error(err);
+        trace.keep();
+        trace.error(err);
+        if (page) await trace.snapshot(page, 'on-error');
         if (status === 'error') {
             // Error kinds and live alerts: once per Failure streak.
             const failure = failures.classify(err);
@@ -543,11 +579,60 @@ const process = async (dryRun = false) => {
                 await startLoginStop(logOptions, entry.message);
             }
         } finally {
+            if (trace.important) {
+                const file = trace.save(status);
+                if (file) logStep(`Trace saved to ${file}`);
+            }
             if (page) await page.close().catch(console.error);
             if (browser) await browser.close().catch(console.error);
         }
     }
     return {status};
+}
+
+// Read-only: signs in and opens pages with GET only. Never submits a form,
+// never notifies Telegram (screenshots there are not fully redacted).
+const captureLimit = async () => {
+    const capture = {capturedAt: new Date().toISOString(), navigations: [], steps: []};
+    let browser;
+    let page;
+    try {
+        const StealthPlugin = require('puppeteer-extra-plugin-stealth');
+        puppeteer.use(StealthPlugin());
+        browser = await launchBrowser();
+        page = await browser.newPage();
+        page.on('response', response => {
+            const request = response.request();
+            if (request.resourceType() !== 'document') return;
+            const entry = {method: request.method(), status: response.status(), url: limitCapture.redactText(response.url())};
+            const location = response.headers().location;
+            if (location) entry.location = limitCapture.redactText(location);
+            capture.navigations.push(entry);
+        });
+        const step = async label => {
+            const raw = await page.evaluate(limitCapture.readPage);
+            capture.steps.push(limitCapture.sanitizeStep(label, page.url(), raw));
+        };
+
+        await loginAndFetchActiveBookingDate(page);
+        await step('account');
+        await page.goto(`${siteInfo.BASE_DATA_URL}/schedule/${siteInfo.SCHEDULE_ID}/continue_actions`);
+        await step('continue_actions');
+        await page.goto(siteInfo.APPOINTMENTS_URL);
+        await step('appointment');
+        // Same GET the warning page's "Continue" button sends; it only opens the form.
+        await page.goto(`${siteInfo.APPOINTMENTS_URL}?confirmed_limit_message=1&commit=Continue`);
+        await step('appointment_confirmed');
+    } catch (err) {
+        capture.error = limitCapture.redactText(err && err.message);
+        console.error(err);
+    } finally {
+        if (page) await page.close().catch(console.error);
+        if (browser) await browser.close().catch(console.error);
+    }
+    const file = limitCapture.writeCapture(capture, path.join(account.paths.dir, 'captures'));
+    logStep(`Limit capture written to ${file}. Review it before sharing.`);
+    return {file, capture};
 }
 
 async function writeDateToFile(now, earliestDateStr, availableTimes) {
@@ -565,6 +650,7 @@ function getAvailableTimesUrl(availableDate) {
 }
 
 const scheduledTasks = [];
+const IS_CAPTURE_LIMIT = global.process.argv.includes('--capture-limit');
 const IS_DRY_RUN = global.process.argv.includes('--dry-run');
 
 
@@ -640,6 +726,10 @@ async function main() {
         return;
     }
     try {
+        if (IS_CAPTURE_LIMIT) {
+            await captureLimit();
+            return;
+        }
         if (IS_DRY_RUN) {
             await process(true);
             return;
@@ -695,4 +785,4 @@ function safeJsonParse(jsonString) {
 
 if (require.main === module) main();
 
-module.exports = {start, process, reschedule, sendHourlyStats, sendNightlySummary};
+module.exports = {start, process, reschedule, captureLimit, sendHourlyStats, sendNightlySummary};
