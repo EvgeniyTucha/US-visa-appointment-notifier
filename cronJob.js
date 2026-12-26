@@ -2,9 +2,10 @@ const fs = require("fs");
 const {sendTelegramNotification} = require('./notifier');
 const {logStep} = require("./utils");
 
-async function getClosestDates() {
+// datesCsv: the Account's dates.csv (docs/adr/0003).
+async function getClosestDates(datesCsv) {
     try {
-        const csvData = fs.readFileSync('./dates.csv', 'utf-8');
+        const csvData = fs.readFileSync(datesCsv, 'utf-8');
         const rows = csvData.trim().split('\n');
         const now = new Date();
         const yesterdayISO = new Date(now.getTime() - (24 * 60 * 60 * 1000) - (now.getTimezoneOffset() * 60000))

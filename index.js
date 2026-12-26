@@ -7,26 +7,72 @@ const fs = require('fs');
 const {execSync} = require('child_process');
 
 const {delay, logStep, debug} = require('./utils');
-const {sendTelegramNotification, sendTelegramScreenshot, sendTelegramScreenshotSecure} = require('./notifier');
+const {configureNotifier, sendTelegramNotification, sendTelegramScreenshot, sendTelegramScreenshotSecure} = require('./notifier');
 const {getClosestDates, logAnalyzer} = require('./cronJob');
 const {isWithinOperatingHours, parseBookedDate} = require('./time');
 const attemptState = require('./attempt-state');
 const rescheduleCap = require('./reschedule-cap');
-const {
-    siteInfo,
-    loginCred,
-    IS_PROD,
-    NEXT_SCHEDULE_POLL_MIN,
-    MAX_NUMBER_OF_POLL,
-    NOTIFY_ON_DATE_BEFORE,
-    EARLIEST_DATE_SHIFT,
-    OPERATING_HOURS,
-    RESERVE,
-    RESCHEDULE_COOLDOWN_HOURS,
-    ATTEMPT_LOG
-} = require('./config');
+const config = require('./config');
+const dataFolder = require('./data-folder');
 
-let maxTries = MAX_NUMBER_OF_POLL
+// Set by start(): global settings, and the Account whose config.env is re-read every check.
+let settings;
+let accountRef;
+let account;
+let siteInfo;
+let loginCred;
+let reserve;
+let cooldownHours;
+let maxTries;
+// The config error last alerted about, so an invalid config.env alerts once, not every check.
+let configErrorAlerted = null;
+
+function applyAccount(next) {
+    account = next;
+    siteInfo = next.siteInfo;
+    loginCred = next.loginCred;
+    configureNotifier({chatId: next.NOTIFY_TG_CHAT_ID, screenshotsDir: next.paths.screenshots});
+}
+
+// Startup: any ConfigError here stops the bot (docs/adr/0003).
+async function start({env = global.process.env, appDir = __dirname} = {}) {
+    settings = config.loadSettings(env);
+    configureNotifier({token: settings.NOTIFY_TG_TOKEN});
+    // Refuse to start with a Reserve below 1: the bot must never spend the last reschedule.
+    reserve = rescheduleCap.parseReserve(settings.RESERVE);
+    cooldownHours = rescheduleCap.parseCooldownHours(settings.RESCHEDULE_COOLDOWN_HOURS);
+    maxTries = settings.MAX_NUMBER_OF_POLL;
+    accountRef = config.findAccount(settings.DATA_DIR, env);
+    applyAccount(config.loadAccount(accountRef));
+    fs.mkdirSync(settings.STATE_DIR, {recursive: true});
+    for (const warning of dataFolder.permissionWarnings([settings.DATA_DIR, account.paths.config])) logStep(`Warning: ${warning}`);
+    const moved = dataFolder.describeMigration(dataFolder.migrateLegacyState({appDir, paths: account.paths}), account.id);
+    if (moved) {
+        logStep(moved);
+        await sendTelegramNotification(moved);
+    }
+    logStep(`Account ${account.id} loaded from ${account.paths.config}`);
+    return {settings, account};
+}
+
+// Re-reads config.env at the start of a check. An invalid file skips the check;
+// one alert per distinct error, sent to the last valid chat.
+async function reloadAccount() {
+    try {
+        applyAccount(config.loadAccount(accountRef));
+    } catch (err) {
+        const msg = `${err.message}. Skipping checks until config.env is fixed.`;
+        logStep(msg);
+        if (configErrorAlerted !== err.message) {
+            configErrorAlerted = err.message;
+            await sendTelegramNotification(msg);
+        }
+        return false;
+    }
+    if (configErrorAlerted) logStep(`Account ${account.id}: config.env is valid again`);
+    configErrorAlerted = null;
+    return true;
+}
 
 
 const loginAndFetchActiveBookingDate = async (page) => {
@@ -263,7 +309,8 @@ const checkForAvailableTimes = async (page, earliestDateStr) => {
 // walks the reschedule path up to (not including) the POST, and changes nothing.
 // Returns {status}, or {stop: true, reason} when checks must stop.
 const process = async (dryRun = false) => {
-    const logOptions = {path: ATTEMPT_LOG};
+    if (!await reloadAccount()) return {status: 'config-invalid'};
+    const logOptions = {path: account.paths.attemptLog};
     const guard = attemptState.checkGuard(logOptions);
     if (guard.blocked) {
         logStep(`Attempt blocked: ${guard.reason}`);
@@ -292,7 +339,7 @@ const process = async (dryRun = false) => {
     try {
         const StealthPlugin = require('puppeteer-extra-plugin-stealth');
         puppeteer.use(StealthPlugin());
-        browser = await puppeteer.launch(!IS_PROD ? {headless: false} : {
+        browser = await puppeteer.launch(!settings.IS_PROD ? {headless: false} : {
             headless: true,
             args: ['--no-sandbox', '--disable-setuid-sandbox']
         });
@@ -316,10 +363,10 @@ const process = async (dryRun = false) => {
         // Reschedule cap (docs/adr/0001): read the portal count every check.
         const {remaining} = await readLimitWarning(page);
         const cap = rescheduleCap.assess(attemptState.readRecords(logOptions),
-            {remaining, bookedDate: bookedDateStr}, {now, reserve: RESERVE, cooldownHours: RESCHEDULE_COOLDOWN_HOURS});
+            {remaining, bookedDate: bookedDateStr}, {now, reserve, cooldownHours});
         const capSummary = `Remaining attempts: ${remaining === null ? 'unknown' : remaining}` +
             (cap.effectiveRemaining !== null && cap.effectiveRemaining !== remaining ? ` (${cap.effectiveRemaining} by the log)` : '') +
-            `, Reserve: ${RESERVE}`;
+            `, Reserve: ${reserve}`;
         const capDecision = cap.canReschedule ? 'would reschedule'
             : `would not reschedule (${rescheduleCap.describeReason(cap.reason)})`;
         logStep(`${capSummary}; ${capDecision}`);
@@ -369,11 +416,11 @@ const process = async (dryRun = false) => {
             logStep(`Earliest date found is ${earliestDateStr}, available times are ${availableTimes}`);
             writeDateToFile(now, earliestDateStr, availableTimes).catch(console.error);
 
-            const shiftDate = addDays(now, EARLIEST_DATE_SHIFT);
+            const shiftDate = addDays(now, account.EARLIEST_DATE_SHIFT);
             if (isBefore(earliestDateAvailable, shiftDate)) {
                 logStep(`Earliest date ${earliestDateStr} is before minimum allowed date ${format(shiftDate, dateFormat)}`);
-            } else if (!isBefore(earliestDateAvailable, parseISO(NOTIFY_ON_DATE_BEFORE))) {
-                logStep(`Earliest date ${earliestDateStr} is not before NOTIFY_ON_DATE_BEFORE (${NOTIFY_ON_DATE_BEFORE})`);
+            } else if (!isBefore(earliestDateAvailable, parseISO(account.NOTIFY_ON_DATE_BEFORE))) {
+                logStep(`Earliest date ${earliestDateStr} is not before NOTIFY_ON_DATE_BEFORE (${account.NOTIFY_ON_DATE_BEFORE})`);
             } else if (cap.canReschedule) {
                 await reschedule(page, earliestDateAvailable, availableTimes[0], siteInfo.FACILITY_ID, newBookedDate => {
                     status = 'rescheduled';
@@ -417,7 +464,7 @@ const process = async (dryRun = false) => {
 async function writeDateToFile(now, earliestDateStr, availableTimes) {
     const row = new Date(now.getTime() - (now.getTimezoneOffset() * 60000)).toISOString() + "," + earliestDateStr + "," + availableTimes + "\n"
 
-    fs.appendFile('./dates.csv', row, err => {
+    fs.appendFile(account.paths.datesCsv, row, err => {
         if (err) {
             console.error(err);
         }
@@ -429,18 +476,56 @@ function getAvailableTimesUrl(availableDate) {
 }
 
 const IS_DRY_RUN = global.process.argv.includes('--dry-run');
+const scheduledTasks = [];
 
-if (require.main === module && IS_DRY_RUN) process(true).catch(console.error);
+function addDays(theDate, days) {
+    return new Date(theDate.getTime() + days * 24 * 60 * 60 * 1000);
+}
 
-if (require.main === module && !IS_DRY_RUN) (async () => {
+function scheduleDailyJobs() {
+    // Daily at 00:01: the closest dates found yesterday.
+    scheduledTasks.push(cron.schedule('1 0 * * *', () => {
+        logStep('Running scheduled task for daily closest dates');
+        getClosestDates(account.paths.datesCsv).then(result => {
+            console.log(result);
+        }).catch(error => {
+            console.error("Error:", error);
+        });
+    }));
+    // Daily at 00:02: the log analyzer.
+    scheduledTasks.push(cron.schedule('2 0 * * *', () => {
+        logStep('Running scheduled task log analyzer');
+        logAnalyzer().then(result => {
+            console.log(result);
+        }).catch(error => {
+            console.error("Error:", error);
+        });
+    }));
+}
+
+async function main() {
     try {
+        await start();
+    } catch (err) {
+        // An invalid config at startup stops the bot (docs/adr/0003).
+        console.error(`Startup failed: ${err.message}`);
+        await sendTelegramNotification(`Startup failed: ${err.message}\n Script stopped`);
+        global.process.exitCode = 1;
+        return;
+    }
+    try {
+        if (IS_DRY_RUN) {
+            await process(true);
+            return;
+        }
+        scheduleDailyJobs();
         while (true) {
             try {
                 execSync('pkill -f chromium');
             } catch (err) {
                 logStep('No stale chromium processes.');
             }
-            if (!isWithinOperatingHours(OPERATING_HOURS)) {
+            if (!isWithinOperatingHours(settings.OPERATING_HOURS)) {
                 logStep(`Outside operating hours (current hour: ${new Date().getHours()}). Sleeping for 30 minutes.`);
                 await delay(30);
                 continue;
@@ -448,43 +533,19 @@ if (require.main === module && !IS_DRY_RUN) (async () => {
             const result = await process();
             if (result && result.stop) {
                 if (result.reason === 'invalid-log') {
-                    throw new Error(`the attempt log ${ATTEMPT_LOG} is invalid; fix or move it, then restart`);
+                    throw new Error(`the attempt log ${account.paths.attemptLog} is invalid; fix or move it, then restart`);
                 }
                 logStep(`Stopping checks: ${result.reason}`);
                 break;
             }
-            logStep(`Sleeping for ${NEXT_SCHEDULE_POLL_MIN} minutes`);
-            await delay(NEXT_SCHEDULE_POLL_MIN);
+            logStep(`Sleeping for ${settings.NEXT_SCHEDULE_POLL_MIN} minutes`);
+            await delay(settings.NEXT_SCHEDULE_POLL_MIN);
         }
     } catch (err) {
         console.error(err);
         await sendTelegramNotification(`Huston we have a problem: ${err}. \n Script stopped`);
     }
-})();
-
-function addDays(theDate, days) {
-    return new Date(theDate.getTime() + days * 24 * 60 * 60 * 1000);
 }
-
-// Schedule the function to run daily at 00:01 (1 minute past midnight)
-if (require.main === module && !IS_DRY_RUN) cron.schedule('1 0 * * *', () => {
-    logStep('Running scheduled task for daily closest dates');
-    getClosestDates().then(result => {
-        console.log(result);
-    }).catch(error => {
-        console.error("Error:", error);
-    });
-});
-
-// Schedule the function to run daily at 00:02 (2 minutes past midnight)
-if (require.main === module && !IS_DRY_RUN) cron.schedule('2 0 * * *', () => {
-    logStep('Running scheduled task log analyzer');
-    logAnalyzer().then(result => {
-        console.log(result);
-    }).catch(error => {
-        console.error("Error:", error);
-    });
-});
 
 class ApplicationError extends Error {
     constructor(message) {
@@ -508,4 +569,6 @@ function safeJsonParse(jsonString) {
     }
 }
 
-module.exports = {process, reschedule};
+if (require.main === module) main();
+
+module.exports = {start, process, reschedule};
