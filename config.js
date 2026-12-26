@@ -8,6 +8,7 @@
 // Every function throws ConfigError with a message fit to show the human.
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const dotenv = require('dotenv');
 const {parseOperatingHours} = require('./time');
 
@@ -22,6 +23,8 @@ class ConfigError extends Error {
 // date-rules.json (docs/adr/0005); their old keys here are ignored with a warning.
 const ACCOUNT_KEYS = ['EMAIL', 'PASSWORD', 'COUNTRY_CODE', 'SCHEDULE_ID', 'FACILITY_ID', 'NOTIFY_TG_CHAT_ID'];
 const LEGACY_KEYS = ['EXCLUDED_DATES', 'NOTIFY_ON_DATE_BEFORE', 'EARLIEST_DATE_SHIFT'];
+// The keys whose change ends a Login stop.
+const LOGIN_KEYS = ['EMAIL', 'PASSWORD', 'COUNTRY_CODE', 'SCHEDULE_ID'];
 
 function number(env, key, fallback) {
     if (env[key] === undefined || env[key] === '') return fallback;
@@ -51,7 +54,6 @@ function loadSettings(env = process.env) {
         STATE_DIR: dataPaths(dataDir).state,
         OPERATING_HOURS: operatingHours,
         NEXT_SCHEDULE_POLL_MIN: number(env, 'NEXT_SCHEDULE_POLL_MIN', 15),
-        MAX_NUMBER_OF_POLL: number(env, 'MAX_NUMBER_OF_POLL', 250),
         NOTIFY_TG_TOKEN: env.NOTIFY_TG_TOKEN,
         RESERVE: env.RESERVE,
         RESCHEDULE_COOLDOWN_HOURS: env.RESCHEDULE_COOLDOWN_HOURS,
@@ -150,9 +152,12 @@ function loadAccount({id, dir}) {
     const v = key => values[key].trim();
     const legacyDateRules = {};
     for (const key of LEGACY_KEYS) if (values[key] !== undefined) legacyDateRules[key] = values[key];
+    const loginValues = LOGIN_KEYS.map(key => (key === 'PASSWORD' ? values[key] : v(key)));
     return {
         id,
         paths,
+        // Identifies the login keys only: a Login stop ends when they change.
+        configHash: crypto.createHash('sha256').update(JSON.stringify(loginValues)).digest('hex').slice(0, 16),
         EMAIL: v('EMAIL'),
         PASSWORD: values.PASSWORD,
         COUNTRY_CODE: v('COUNTRY_CODE'),
@@ -169,6 +174,7 @@ module.exports = {
     ConfigError,
     ACCOUNT_KEYS,
     LEGACY_KEYS,
+    LOGIN_KEYS,
     loadSettings,
     dataPaths,
     findAccount,

@@ -41,7 +41,7 @@ $ npm start
 - Logs you into the portal
 - checks for schedules by day
 - If there's a date before your initial appointment, it notifies you via email
-- If no dates found, the process waits for set amount of seconds to cool down before restarting and will stop when it reaches the set max retries.
+- If no dates found, the process waits `NEXT_SCHEDULE_POLL_MIN` minutes before the next check.
 
 > see `config.js` or `.env.example` for values you can configure
 
@@ -79,4 +79,6 @@ You can create a free account with <https://www.mailgun.com/> which should be su
   `npm install puppeteer-extra puppeteer-extra-plugin-stealth node-telegram-bot-api`
 - start the process with `npm start`
 - `npm run dry-run` does one check that changes nothing: it reports the Candidate date, its times, the remaining reschedule attempts and whether the bot would reschedule, and opens the reschedule form without submitting it
+- every failed check is classified as `login`, `portal-down`, `page-changed`, `timeout` or `unexpected` and alerted once per streak of the same kind (`page-changed`, `login` and `unexpected` at once, `timeout` after 5 in a row, `portal-down` never). Two rejected sign-ins in a row set a Login stop: the bot stops logging in, so the portal account is not locked, until `EMAIL`, `PASSWORD`, `COUNTRY_CODE` or `SCHEDULE_ID` in `config.env` changes
+- Telegram gets hourly stats inside `OPERATING_HOURS` and a nightly summary 5 minutes after they end, built from the attempt log: checks by outcome, failures by kind, the best Candidate dates, the booked date, remaining attempts and the mode (auto, notify-only or stopped)
 - the portal allows 3 reschedules per appointment and then locks it. The bot reads the remaining count on every check and never spends the last `RESERVE` (default 1) attempts itself; then it only notifies you about earlier dates. Each check is logged to the Account's `attempt-log.jsonl`; after booking a new appointment run `npm run reset-cap`. See [docs/adr/0001-reschedule-cap-policy.md](docs/adr/0001-reschedule-cap-policy.md)

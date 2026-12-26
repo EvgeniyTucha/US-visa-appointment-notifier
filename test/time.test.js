@@ -41,3 +41,12 @@ test('the booked date is parsed as a calendar date, whatever the time of day or 
     assert.equal(time.parseBookedDate('31 February, 2030, 10:00'), null);
     assert.equal(time.parseBookedDate(null), null);
 });
+
+test('lastWindow: the Operating-hours window that ended most recently', () => {
+    const {lastWindow} = require('../time');
+    const hours = {start: 16, end: 2};
+    assert.deepEqual(lastWindow(hours, new Date(2030, 0, 2, 2, 5)), {from: new Date(2030, 0, 1, 16), to: new Date(2030, 0, 2, 2)});
+    assert.deepEqual(lastWindow(hours, new Date(2030, 0, 2, 1, 0)), {from: new Date(2029, 11, 31, 16), to: new Date(2030, 0, 1, 2)});
+    assert.deepEqual(lastWindow({start: 8, end: 20}, new Date(2030, 0, 1, 20, 5)), {from: new Date(2030, 0, 1, 8), to: new Date(2030, 0, 1, 20)});
+    assert.deepEqual(lastWindow({start: 0, end: 24}, new Date(2030, 0, 2, 0, 5)), {from: new Date(2030, 0, 1, 0), to: new Date(2030, 0, 2, 0)});
+});

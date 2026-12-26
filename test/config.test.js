@@ -148,7 +148,6 @@ test('global settings: defaults, parsing and DATA_DIR', () => {
     assert.equal(settings.STATE_DIR, path.join(path.resolve('./data'), 'state'));
     assert.deepEqual(settings.OPERATING_HOURS, {start: 0, end: 24});
     assert.equal(settings.NEXT_SCHEDULE_POLL_MIN, 15);
-    assert.equal(settings.MAX_NUMBER_OF_POLL, 250);
     assert.equal(settings.IS_PROD, false);
     const custom = config.loadSettings({DATA_DIR: '/srv/visa', OPERATING_HOURS: '16-02', NEXT_SCHEDULE_POLL_MIN: '60', NODE_ENV: 'prod', NOTIFY_TG_TOKEN: 't'});
     assert.equal(custom.DATA_DIR, path.resolve('/srv/visa'));
@@ -183,4 +182,20 @@ test('Account keys in process.env never reach the Account config', t => {
 test('global settings: invalid values are rejected', () => {
     assert.throws(() => config.loadSettings({OPERATING_HOURS: '9-5pm'}), /OPERATING_HOURS/);
     assert.throws(() => config.loadSettings({NEXT_SCHEDULE_POLL_MIN: 'soon'}), /NEXT_SCHEDULE_POLL_MIN/);
+});
+
+test('configHash covers only EMAIL, PASSWORD, COUNTRY_CODE and SCHEDULE_ID (the Login stop ends when they change)', t => {
+    const dataDir = tempDataDir(t);
+    writeAccount(dataDir, 'alex', {...VALID, ...LEGACY});
+    const ref = config.findAccount(dataDir);
+    const first = config.loadAccount(ref).configHash;
+    assert.match(first, /^[0-9a-f]{16}$/);
+    assert.equal(config.loadAccount(ref).configHash, first, 'the same contents give the same hash');
+    // Other keys, the old Date rule lines and comments do not end a Login stop.
+    writeAccount(dataDir, 'alex', {...VALID, FACILITY_ID: '94', NOTIFY_TG_CHAT_ID: '-1', EXCLUDED_DATES: '2030-05-05'});
+    assert.equal(config.loadAccount(ref).configHash, first);
+    for (const key of config.LOGIN_KEYS) {
+        writeAccount(dataDir, 'alex', {...VALID, [key]: key === 'COUNTRY_CODE' ? 'en-gb' : key === 'SCHEDULE_ID' ? '1' : 'changed'});
+        assert.notEqual(config.loadAccount(ref).configHash, first, key);
+    }
 });

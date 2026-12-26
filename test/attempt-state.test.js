@@ -19,7 +19,7 @@ test('persists each status as a JSON line and requires an explicit path', t => {
     }
     const lines = fs.readFileSync(file, 'utf8').trimEnd().split('\n').map(JSON.parse);
     assert.deepEqual(lines, ['error', 'dry-run', 'rescheduled', 'no-slots'].map(status => ({timestamp: now.toISOString(), status})));
-    assert.throws(() => appendAttempt('error', {now}), /path is required/);
+    assert.throws(() => appendAttempt('error', {now}), /path is required/, 'no default path outside the Account folder');
     assert.equal(checkGuard({path: file, now}).blocked, false);
     assert.throws(() => appendAttempt('unknown', {path: file, now}));
     assert.equal(fs.readFileSync(file, 'utf8').trimEnd().split('\n').length, 4);
@@ -106,4 +106,18 @@ test('malformed records and read failures fail closed', t => {
     }
     assert.equal(checkGuard({path: path.dirname(file), now}).blocked, true);
     assert.equal(checkGuard({path: file, now: new Date('invalid')}).blocked, true);
+});
+test('error kinds and the Login stop are persisted; old entries without them stay valid', t => {
+    const file = fixture(t);
+    fs.writeFileSync(file, JSON.stringify({timestamp: now.toISOString(), status: 'error'}) + '\n');
+    appendAttempt('error', {path: file, now, kind: 'page-changed', message: 'No date found', alerted: true});
+    appendAttempt('login-stop', {path: file, now, configHash: 'abc'});
+    appendAttempt('login-cleared', {path: file, now, configHash: 'def'});
+    const records = readRecords({path: file});
+    assert.deepEqual(records[0], {timestamp: now.toISOString(), status: 'error'});
+    assert.deepEqual(records[1], {timestamp: now.toISOString(), status: 'error', kind: 'page-changed', message: 'No date found', alerted: true});
+    assert.deepEqual(records.slice(2).map(r => [r.status, r.configHash]), [['login-stop', 'abc'], ['login-cleared', 'def']]);
+    assert.equal(checkGuard({path: file, now}).blocked, false, 'Login stop entries do not extend the error streak');
+    fs.appendFileSync(file, JSON.stringify({timestamp: now.toISOString(), status: 'error', alerted: 'yes'}) + '\n');
+    assert.equal(checkGuard({path: file, now}).reason, 'invalid-log');
 });

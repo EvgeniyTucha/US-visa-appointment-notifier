@@ -7,7 +7,7 @@
 const LIMIT = 3;
 const SPENDS = new Set(['rescheduled', 'unconfirmed', 'manual-reschedule']);
 // Entries that are not a Check: bookkeeping and dry runs never carry a usable reading.
-const NOT_CHECKS = new Set(['manual-reschedule', 'released', 'reset', 'dry-run']);
+const NOT_CHECKS = new Set(['manual-reschedule', 'released', 'reset', 'dry-run', 'login-stop', 'login-cleared']);
 
 function parseReserve(value) {
     if (value === undefined || value === '') return 1;

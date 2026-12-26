@@ -19,6 +19,18 @@ function isWithinOperatingHours({start, end}, now = new Date()) {
     return start < end ? hour >= start && hour < end : hour >= start || hour < end;
 }
 
+// The most recent Operating-hours window that has ended by `now`: {from, to}.
+// "00-24" is a 24-hour window ending at midnight.
+function lastWindow({start, end}, now = new Date()) {
+    const to = new Date(now);
+    to.setHours(end % 24, 0, 0, 0);
+    if (to > now) to.setDate(to.getDate() - 1);
+    const hours = (end - start + 24) % 24 || 24;
+    const from = new Date(to);
+    from.setHours(from.getHours() - hours);
+    return {from, to};
+}
+
 // The portal shows the booked appointment as "1 April, 2030, 10:00" in the
 // consulate's local time. Only the calendar date matters, so it is returned as
 // local midnight of that date, with no time-zone conversion.
@@ -29,4 +41,4 @@ function parseBookedDate(text) {
     return isValid(date) ? date : null;
 }
 
-module.exports = {parseOperatingHours, isWithinOperatingHours, parseBookedDate};
+module.exports = {parseOperatingHours, isWithinOperatingHours, lastWindow, parseBookedDate};
