@@ -34,7 +34,7 @@
     "mailgun.js": "^8.0.0",
     "node-cron": "^3.0.3",
     "node-telegram-bot-api": "^0.63.0",
-    "puppeteer": "^23.9.0",
+    "puppeteer": "^26.0.0",
     "puppeteer-extra": "^3.3.6",
     "puppeteer-extra-plugin-stealth": "^2.11.2"
   }

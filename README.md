@@ -96,3 +96,15 @@ You can create a free account with <https://www.mailgun.com/> which should be su
 - every failed check is classified as `login`, `portal-down`, `page-changed`, `timeout` or `unexpected` and alerted once per streak of the same kind (`page-changed`, `login` and `unexpected` at once, `timeout` after 5 in a row, `portal-down` never). Two rejected sign-ins in a row set a Login stop: the bot stops logging in, so the portal account is not locked, until `EMAIL`, `PASSWORD`, `COUNTRY_CODE` or `SCHEDULE_ID` in `config.env` changes
 - Telegram gets hourly stats inside `OPERATING_HOURS` and a nightly summary 5 minutes after they end, built from the attempt log: checks by outcome, failures by kind, the best Candidate dates, the booked date, remaining attempts and the mode (auto, notify-only or stopped)
 - the portal allows 3 reschedules per appointment and then locks it. The bot reads the remaining count on every check and never spends the last `RESERVE` (default 1) attempts itself; then it only notifies you about earlier dates. Each check is logged to the Account's `attempt-log.jsonl`; after booking a new appointment run `npm run reset-cap`. See [docs/adr/0001-reschedule-cap-policy.md](docs/adr/0001-reschedule-cap-policy.md)
+
+## Running in Docker
+
+```bash
+mkdir -p data/accounts/<account-id>
+cp accounts/example/config.env.example data/accounts/<account-id>/config.env   # then fill it in
+cp .env.example .env                                                           # global settings
+sudo chown -R 10001:10001 data
+docker compose up -d --build
+```
+
+The image ([Dockerfile](Dockerfile)) builds on amd64 and arm64 with Debian's Chromium and runs as UID 10001. Everything the bot keeps is in the one mounted folder, `./data:/data`, so rebuilds keep the reschedule history. The loop touches `data/state/heartbeat` every iteration; the container is marked unhealthy, and the bot exits so `restart: unless-stopped` brings it back, when the heartbeat is older than 2 × `NEXT_SCHEDULE_POLL_MIN` + 30 min. `docker compose stop` closes the browser and exits cleanly. See [docs/adr/0004-container-deployment.md](docs/adr/0004-container-deployment.md).

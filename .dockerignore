@@ -1,0 +1,5 @@
+# The image holds code only. Never send config, state or personal data to the build context.
+**
+!package.json
+!package-lock.json
+!*.js

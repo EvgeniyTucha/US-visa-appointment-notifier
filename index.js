@@ -5,7 +5,6 @@ const dateFormat = 'yyyy-MM-dd';
 const cron = require('node-cron');
 const fs = require('fs');
 const path = require('path');
-const {execSync} = require('child_process');
 
 const {delay, logStep, debug} = require('./utils');
 const {configureNotifier, sendTelegramNotification, sendTelegramScreenshot, sendTelegramScreenshotSecure} = require('./notifier');
@@ -18,6 +17,7 @@ const failures = require('./failures');
 const stats = require('./stats');
 const limitCapture = require('./limit-capture');
 const {createTrace, noopTrace} = require('./trace');
+const {heartbeatFile, createHeartbeat} = require('./heartbeat');
 const {selectCandidateDate, describeSelection, describeSkipped} = require('./date-selection');
 const dateRulesFile = require('./date-rules');
 
@@ -390,10 +390,22 @@ const checkForAvailableTimes = async (page, earliestDateStr) => {
 // One check. With dryRun it reports what it found and what the cap would allow,
 // walks the reschedule path up to (not including) the POST, and changes nothing.
 // Returns {status}, or {stop: true, reason} when checks must stop.
-const launchBrowser = () => puppeteer.launch(!settings.IS_PROD ? {headless: false} : {
-    headless: true,
-    args: ['--no-sandbox', '--disable-setuid-sandbox']
-});
+// Browsers still open, so a SIGTERM can close them before the process exits.
+const openBrowsers = new Set();
+
+// Puppeteer's own signal handlers are off: shutdown() below handles them.
+const launchBrowser = async () => {
+    const browser = await puppeteer.launch({
+        headless: settings.IS_PROD,
+        args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'],
+        handleSIGINT: false,
+        handleSIGTERM: false,
+        handleSIGHUP: false,
+    });
+    openBrowsers.add(browser);
+    if (typeof browser.once === 'function') browser.once('disconnected', () => openBrowsers.delete(browser));
+    return browser;
+};
 
 const process = async (dryRun = false) => {
     if (!await reloadAccount()) return {status: 'config-invalid'};
@@ -715,7 +727,40 @@ function scheduleStats() {
     scheduledTasks.push(cron.schedule(`5 ${settings.OPERATING_HOURS.end % 24} * * *`, run('Nightly summary', sendNightlySummary)));
 }
 
+let heartbeat = null;
+let stopWatchdog = () => {};
+let shuttingDown = false;
+
+// SIGTERM (docker stop) and SIGINT: stop the cron jobs, close any open browser
+// and exit within Docker's 30 s grace period. A reschedule POST cut short here
+// is an unconfirmed reschedule, which the next check reconciles (docs/adr/0001).
+async function shutdown(signal) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logStep(`Received ${signal}, shutting down`);
+    stopWatchdog();
+    for (const task of scheduledTasks) task.stop();
+    const closing = Promise.allSettled([...openBrowsers].map(browser => browser.close()));
+    await Promise.race([closing, new Promise(resolve => setTimeout(resolve, 10 * 1000))]);
+    global.process.exit(0);
+}
+
+// The watchdog exits with an error so `restart: unless-stopped` starts a fresh process.
+function startHeartbeat() {
+    fs.mkdirSync(settings.STATE_DIR, {recursive: true});
+    heartbeat = createHeartbeat({file: heartbeatFile(settings.STATE_DIR), pollMin: settings.NEXT_SCHEDULE_POLL_MIN, log: logStep});
+    heartbeat.beat();
+    stopWatchdog = heartbeat.startWatchdog(async age => {
+        const msg = `Watchdog: no heartbeat for ${Math.round(age / 60000)} min (limit ${heartbeat.limitMs / 60000} min). Exiting so the container restarts.`;
+        logStep(msg);
+        await Promise.race([sendTelegramNotification(msg).catch(() => {}), new Promise(resolve => setTimeout(resolve, 15 * 1000))]);
+        global.process.exit(1);
+    });
+}
+
 async function main() {
+    global.process.once('SIGTERM', () => shutdown('SIGTERM'));
+    global.process.once('SIGINT', () => shutdown('SIGINT'));
     try {
         await start();
     } catch (err) {
@@ -735,12 +780,9 @@ async function main() {
             return;
         }
         scheduleStats();
+        startHeartbeat();
         while (true) {
-            try {
-                execSync('pkill -f chromium');
-            } catch (err) {
-                logStep('No stale chromium processes.');
-            }
+            heartbeat.beat();
             if (!isWithinOperatingHours(settings.OPERATING_HOURS)) {
                 logStep(`Outside operating hours (current hour: ${new Date().getHours()}). Sleeping for 30 minutes.`);
                 await delay(30);
@@ -750,9 +792,7 @@ async function main() {
             if (result && result.stop) {
                 // The invalid-log alert was sent by the check itself.
                 for (const task of scheduledTasks) task.stop();
-                logStep('Checks stopped. Restart the bot to resume.');
-                global.process.exitCode = 1;
-                return;
+                await idleUntilRestart();
             }
             logStep(`Sleeping for ${settings.NEXT_SCHEDULE_POLL_MIN} minutes`);
             await delay(settings.NEXT_SCHEDULE_POLL_MIN);
@@ -762,6 +802,19 @@ async function main() {
         for (const task of scheduledTasks) task.stop();
         await sendTelegramNotification(`Huston we have a problem: ${err}. \n Script stopped`);
         global.process.exitCode = 1;
+        stopWatchdog();
+    }
+}
+
+// A stop (an invalid attempt log) must survive `restart: unless-stopped`: rather
+// than exit and be restarted into another check, the process stays up without
+// checks, still beating, until the human restarts it. The Login stop does not
+// idle here: it ends by itself when the login in config.env changes.
+async function idleUntilRestart() {
+    logStep('Checks stopped. Restart the bot (docker compose restart) to resume.');
+    while (true) {
+        heartbeat.beat();
+        await delay(30);
     }
 }
 
