@@ -10,7 +10,7 @@ const STATUSES = new Set(['error', 'dry-run', 'rescheduled', 'no-slots', 'unconf
 const BOOKKEEPING = ['manual-reschedule', 'released', 'reset'];
 const AVAILABILITY_STATUSES = new Set(['rescheduled', 'no-slots', 'unconfirmed']);
 // Every field is optional, so older entries stay valid.
-const EXTRA_FIELDS = ['remaining', 'bookedDate', 'alertedDate'];
+const EXTRA_FIELDS = ['remaining', 'bookedDate', 'alertedDate', 'earliestDate', 'candidateDate'];
 const COOLDOWN_MS = 30 * 60 * 1000;
 
 // The caller passes the path (config ATTEMPT_LOG); there is no default.
@@ -54,7 +54,8 @@ function readRecords(options = {}) {
         if (!record || typeof record !== 'object' || Array.isArray(record) ||
             !STATUSES.has(record.status) || typeof record.timestamp !== 'string' ||
             !isNullable(record.remaining, 'number') || !isNullable(record.bookedDate, 'string') ||
-            !isNullable(record.alertedDate, 'string')) {
+            !isNullable(record.alertedDate, 'string') || !isNullable(record.earliestDate, 'string') ||
+            !isNullable(record.candidateDate, 'string')) {
             throw new Error('Invalid attempt record');
         }
         const date = new Date(record.timestamp);

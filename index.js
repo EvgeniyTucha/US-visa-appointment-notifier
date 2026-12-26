@@ -1,5 +1,5 @@
 const puppeteer = require('puppeteer-extra');
-const {parseISO, compareAsc, isBefore, format, isEqual, subDays} = require('date-fns')
+const {parseISO, format, subDays} = require('date-fns')
 require('dotenv').config();
 const dateFormat = 'yyyy-MM-dd';
 const cron = require('node-cron');
@@ -14,11 +14,15 @@ const attemptState = require('./attempt-state');
 const rescheduleCap = require('./reschedule-cap');
 const config = require('./config');
 const dataFolder = require('./data-folder');
+const {selectCandidateDate, describeSelection, describeSkipped} = require('./date-selection');
+const dateRulesFile = require('./date-rules');
 
 // Set by start(): global settings, and the Account whose config.env is re-read every check.
 let settings;
 let accountRef;
 let account;
+// The Account's Date rules (date-rules.json, docs/adr/0005), re-read every check with config.env.
+let dateRules = dateRulesFile.defaultRules();
 let siteInfo;
 let loginCred;
 let reserve;
@@ -51,27 +55,77 @@ async function start({env = global.process.env, appDir = __dirname} = {}) {
         logStep(moved);
         await sendTelegramNotification(moved);
     }
+    await migrateDateRules();
     logStep(`Account ${account.id} loaded from ${account.paths.config}`);
     return {settings, account};
 }
 
-// Re-reads config.env at the start of a check. An invalid file skips the check;
-// one alert per distinct error, sent to the last valid chat.
+function isoDay(date) {
+    return format(date, dateFormat);
+}
+
+// Upgrade (docs/adr/0005): with no date-rules.json, copy the old config.env
+// values into it once, with one message. Old lines left after that only warn.
+async function migrateDateRules(now = new Date()) {
+    const file = account.paths.dateRules;
+    let exists;
+    try {
+        exists = dateRulesFile.readDateRules(file).exists;
+    } catch (err) {
+        // An invalid file is reported at every check (fail closed), never overwritten.
+        exists = true;
+    }
+    const legacyKeys = Object.keys(account.legacyDateRules || {});
+    if (!exists && legacyKeys.length) {
+        let rules;
+        try {
+            rules = dateRulesFile.rulesFromLegacy(account.legacyDateRules, isoDay(now));
+        } catch (err) {
+            throw new config.ConfigError(`Account ${account.id}: cannot copy the Date rules from config.env into date-rules.json: ${err.message}`);
+        }
+        rules = {...rules, updatedAt: now.toISOString(), updatedBy: 'config.env'};
+        dateRulesFile.writeDateRules(file, rules);
+        const msg = `Account ${account.id}: the Date rules (${legacyKeys.join(', ')}) were copied from config.env into ` +
+            `${file}. Edit that file from now on; the lines in config.env are now ignored and can be deleted.`;
+        logStep(msg);
+        await sendTelegramNotification(msg);
+    }
+    if (legacyKeys.length) {
+        logStep(`Warning: Account ${account.id}: config.env still has ${legacyKeys.join(', ')}: ignored, the Date rules are in date-rules.json. Delete these lines from config.env.`);
+    }
+}
+
+// Re-reads config.env and date-rules.json at the start of a check. An invalid
+// file skips the Check; one alert per distinct error, with the last valid chat.
 async function reloadAccount() {
+    let msg = null;
+    let key = null;
     try {
         applyAccount(config.loadAccount(accountRef));
     } catch (err) {
-        const msg = `${err.message}. Skipping checks until config.env is fixed.`;
-        logStep(msg);
-        if (configErrorAlerted !== err.message) {
-            configErrorAlerted = err.message;
-            await sendTelegramNotification(msg);
-        }
-        return false;
+        key = err.message;
+        msg = `${err.message}. Skipping checks until config.env is fixed.`;
     }
-    if (configErrorAlerted) logStep(`Account ${account.id}: config.env is valid again`);
-    configErrorAlerted = null;
-    return true;
+    if (!msg) {
+        try {
+            dateRules = dateRulesFile.readDateRules(account.paths.dateRules).rules;
+        } catch (err) {
+            if (!(err instanceof dateRulesFile.DateRulesError)) throw err;
+            key = `Account ${account.id}: ${err.message}`;
+            msg = `${key}. Skipping checks until date-rules.json is fixed, or deleted to use the default Date rules.`;
+        }
+    }
+    if (!msg) {
+        if (configErrorAlerted) logStep(`Account ${account.id}: config.env and date-rules.json are valid again`);
+        configErrorAlerted = null;
+        return true;
+    }
+    logStep(msg);
+    if (configErrorAlerted !== key) {
+        configErrorAlerted = key;
+        await sendTelegramNotification(msg);
+    }
+    return false;
 }
 
 
@@ -274,10 +328,11 @@ const checkForSchedules = async (page) => {
         throw new ApplicationError("Failed to parse dates from response");
     }
 
-    const dates = parsedBody.map(item => parseISO(item.date));
-    const [earliest] = dates.sort(compareAsc)
+    // ISO dates (YYYY-MM-DD), earliest first. The log line below reports the raw earliest.
+    const dates = parsedBody.map(item => format(parseISO(item.date), dateFormat)).sort();
+    const earliest = dates.length ? parseISO(dates[0]) : undefined;
     logStep(`earliest available date found: ${earliest}`);
-    return earliest;
+    return dates;
 }
 
 const checkForAvailableTimes = async (page, earliestDateStr) => {
@@ -380,61 +435,75 @@ const process = async (dryRun = false) => {
             }
         }
 
-        const earliestDateAvailable = await checkForSchedules(page);
-        const earliestDateStr = earliestDateAvailable && format(earliestDateAvailable, dateFormat);
+        // Candidate date (docs/adr/0002): filter the whole list, then one times lookup at most.
+        const dates = await checkForSchedules(page);
+        const selection = selectCandidateDate(dates, {
+            today: format(now, dateFormat),
+            earliestDateShift: dateRules.earliestDateShift,
+            bookedThreshold: format(activeAppointmentDate, dateFormat),
+            notifyBefore: dateRules.notifyBefore,
+            excludedDates: dateRules.excludedDates,
+        });
+        const candidate = selection.date;
+        logStep(describeSelection(selection));
+        if (!dryRun) {
+            entry.earliestDate = selection.earliest;
+            entry.candidateDate = candidate;
+        }
         let availableTimes;
-        if (earliestDateAvailable) {
-            availability.closestDate = earliestDateStr;
-            if (dryRun || isBefore(earliestDateAvailable, activeAppointmentDate)) {
-                availableTimes = await checkForAvailableTimes(page, earliestDateStr);
-                if (availableTimes) availability.closestTime = [...availableTimes].sort()[0];
-            } else {
-                logStep(`Earliest date [${earliestDateStr}] available to book is after already scheduled appointment on [${format(activeAppointmentDate, dateFormat)}]`)
+        if (candidate) {
+            availability.closestDate = candidate;
+            availableTimes = await checkForAvailableTimes(page, candidate);
+            if (availableTimes && availableTimes.length) {
+                availability.closestTime = [...availableTimes].sort()[0];
             }
         }
-
         if (dryRun) {
-            // Walk the same path a real reschedule takes, up to (not including) the POST.
+            // Walk the same path a real reschedule takes, up to (not including) the POST,
+            // whether or not dates are available.
             await openRescheduleForm(page);
             const capLine = `${capSummary}; the bot ${capDecision}.`;
-            if (!earliestDateAvailable) {
+            const skippedText = describeSkipped(selection.skipped);
+            if (!selection.earliest) {
                 const msg = `Dry run: no available appointment dates found. No appointment was changed. ${capLine}`;
                 logStep(msg);
                 await sendTelegramNotification(msg);
                 return {status};
             }
-            const times = availableTimes ? availableTimes.join(', ') : 'none';
-            const msg = `Dry run successful: earliest available date ${earliestDateStr}; available times: ${times}. ` +
-                `No appointment was changed. ${capLine}`;
+            if (!candidate) {
+                const msg = `Dry run: no Candidate date among ${selection.total} available date(s) (earliest ${selection.earliest}; ` +
+                    `skipped ${skippedText}). No appointment was changed. ${capLine}`;
+                logStep(msg);
+                await sendTelegramNotification(msg);
+                return {status};
+            }
+            const times = availableTimes && availableTimes.length ? availableTimes.join(', ') : 'none';
+            const msg = `Dry run successful: Candidate date ${candidate}; available times: ${times}` +
+                (skippedText ? ` (earliest available ${selection.earliest}; skipped ${skippedText})` : '') +
+                `. No appointment was changed. ${capLine}`;
             logStep(msg);
             await sendTelegramNotification(msg);
             await sendTelegramScreenshot(page, `dry_run_${format(now, dateFormat)}`);
             return {status};
         }
+        if (candidate && availableTimes && availableTimes.length) {
+            logStep(`Candidate date is ${candidate}, available times are ${availableTimes}`);
+            writeDateToFile(now, candidate, availableTimes).catch(console.error);
 
-        if (availableTimes) {
-            logStep(`Earliest date found is ${earliestDateStr}, available times are ${availableTimes}`);
-            writeDateToFile(now, earliestDateStr, availableTimes).catch(console.error);
-
-            const shiftDate = addDays(now, account.EARLIEST_DATE_SHIFT);
-            if (isBefore(earliestDateAvailable, shiftDate)) {
-                logStep(`Earliest date ${earliestDateStr} is before minimum allowed date ${format(shiftDate, dateFormat)}`);
-            } else if (!isBefore(earliestDateAvailable, parseISO(account.NOTIFY_ON_DATE_BEFORE))) {
-                logStep(`Earliest date ${earliestDateStr} is not before NOTIFY_ON_DATE_BEFORE (${account.NOTIFY_ON_DATE_BEFORE})`);
-            } else if (cap.canReschedule) {
-                await reschedule(page, earliestDateAvailable, availableTimes[0], siteInfo.FACILITY_ID, newBookedDate => {
+            if (cap.canReschedule) {
+                await reschedule(page, parseISO(candidate), availableTimes[0], siteInfo.FACILITY_ID, newBookedDate => {
                     status = 'rescheduled';
                     attemptState.appendAttempt(status, {...logOptions, availability, ...entry, bookedDate: newBookedDate});
                     recorded = true;
                 }, {expectedRemaining: remaining, onPosted: () => { posted = true; }});
-            } else if (!cap.alertedDate || earliestDateStr < cap.alertedDate) {
-                // Notify-only mode: tell the human, once per new earlier date.
-                const msg = `Earlier date available: ${earliestDateStr} (times: ${availableTimes.join(', ')}). ` +
+            } else if (!cap.alertedDate || candidate < cap.alertedDate) {
+                // Notify-only mode: tell the human, once per new earlier Candidate date.
+                const msg = `Earlier date available: ${candidate} (times: ${availableTimes.join(', ')}). ` +
                     `The bot will not reschedule because ${rescheduleCap.describeReason(cap.reason)}. ${capSummary}. ` +
                     `Reschedule by hand if you want it.`;
                 logStep(msg);
                 await sendTelegramNotification(msg);
-                entry.alertedDate = earliestDateStr;
+                entry.alertedDate = candidate;
             }
         }
     } catch (err) {
@@ -477,10 +546,6 @@ function getAvailableTimesUrl(availableDate) {
 
 const IS_DRY_RUN = global.process.argv.includes('--dry-run');
 const scheduledTasks = [];
-
-function addDays(theDate, days) {
-    return new Date(theDate.getTime() + days * 24 * 60 * 60 * 1000);
-}
 
 function scheduleDailyJobs() {
     // Daily at 00:01: the closest dates found yesterday.

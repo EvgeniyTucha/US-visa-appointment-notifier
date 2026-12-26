@@ -16,8 +16,13 @@ async function setup(t, options = {}) {
     fs.mkdirSync(accountDir, {recursive: true});
     fs.writeFileSync(path.join(accountDir, 'config.env'), [
         "EMAIL='test@example.com'", "PASSWORD='test'", "COUNTRY_CODE='en-ca'", "SCHEDULE_ID='1'", "FACILITY_ID='95'",
-        "NOTIFY_ON_DATE_BEFORE='2031-01-01'", "EARLIEST_DATE_SHIFT='2'", "NOTIFY_TG_CHAT_ID='1'",
+        "NOTIFY_TG_CHAT_ID='1'",
     ].join('\n') + '\n');
+    if (options.dateRules !== null) {
+        fs.writeFileSync(path.join(accountDir, 'date-rules.json'), JSON.stringify(
+            options.dateRules || {excludedDates: [], notifyBefore: '2031-01-01', earliestDateShift: 2}));
+    }
+    if (options.legacy) fs.appendFileSync(path.join(accountDir, 'config.env'), options.legacy);
     const attemptLog = path.join(accountDir, 'attempt-log.jsonl');
     const warning = options.warning !== false;
     const calls = {urls: [], headers: [], posts: [], messages: [], screenshots: [], logs: []};
@@ -178,7 +183,7 @@ test('a dry run reports the cap decision, opens the form and never posts', async
     const {app, calls, log} = await setup(t, {remaining: 1});
     assert.deepEqual(await app.process(true), {status: 'dry-run'});
     assert.equal(calls.posts.length, 0);
-    assert.match(calls.messages[0], /Dry run successful: earliest available date 2030-04-01; available times: 09:00\. No appointment was changed\. Remaining attempts: 1, Reserve: 1; the bot would not reschedule \(only the Reserve is left\)/);
+    assert.match(calls.messages[0], /Dry run successful: Candidate date 2030-04-01; available times: 09:00\. No appointment was changed\. Remaining attempts: 1, Reserve: 1; the bot would not reschedule \(only the Reserve is left\)/);
     assert.ok(calls.urls.includes(CONFIRMED));
     assert.deepEqual(log().map(r => r.status), ['dry-run']);
     assert.equal(log()[0].remaining, undefined, 'dry runs record no cap fields');
@@ -202,4 +207,40 @@ test('an invalid config.env skips the check and alerts once until it is fixed', 
     assert.deepEqual(calls.urls, [], 'no login with an invalid config');
     fs.writeFileSync(configFile, valid);
     assert.deepEqual(await app.process(), {status: 'rescheduled'});
+});
+
+test('the Candidate date skips excluded dates; times are fetched only for it', async t => {
+    const {app, calls, log} = await setup(t, {
+        dates: ['2030-03-01', '2030-04-01', '2030-04-02'],
+        dateRules: {excludedDates: [{from: '2030-03-01', to: '2030-03-01'}, {from: '2030-04-01', to: '2030-04-01'}], notifyBefore: null, earliestDateShift: 2},
+        bookedAfter: '2 April, 2030, 10:00',
+    });
+    assert.deepEqual(await app.process(), {status: 'rescheduled'});
+    assert.equal(calls.posts[0].formData['appointments[consulate_appointment][date]'], '2030-04-02');
+    assert.equal(calls.urls.filter(url => url.includes('/times/')).length, 1);
+    assert.deepEqual([log()[0].earliestDate, log()[0].candidateDate], ['2030-03-01', '2030-04-02']);
+});
+
+test('no Candidate date: no times lookup and no reschedule', async t => {
+    const {app, calls} = await setup(t, {dates: ['2030-06-01'], booked: '1 June, 2030, 10:00'});
+    assert.deepEqual(await app.process(), {status: 'no-slots'});
+    assert.equal(calls.urls.filter(url => url.includes('/times/')).length, 0);
+    assert.equal(calls.posts.length, 0);
+    assert.ok(calls.logs.some(line => line.startsWith('selected date: none')));
+});
+
+test('an invalid date-rules.json skips checks with one alert', async t => {
+    const {app, calls, attemptLog} = await setup(t);
+    fs.writeFileSync(path.join(path.dirname(attemptLog), 'date-rules.json'), '{"notifyBefore": "soon"}');
+    assert.deepEqual(await app.process(), {status: 'config-invalid'});
+    assert.deepEqual(await app.process(), {status: 'config-invalid'});
+    assert.equal(calls.messages.filter(msg => /notifyBefore/.test(msg)).length, 1);
+    assert.deepEqual(calls.urls, []);
+});
+
+test('the old Date rule keys in config.env are copied into date-rules.json once', async t => {
+    const {calls, attemptLog} = await setup(t, {dateRules: null, legacy: "NOTIFY_ON_DATE_BEFORE='2031-01-01'\nEARLIEST_DATE_SHIFT='3'\n"});
+    const rules = JSON.parse(fs.readFileSync(path.join(path.dirname(attemptLog), 'date-rules.json'), 'utf8'));
+    assert.deepEqual([rules.notifyBefore, rules.earliestDateShift, rules.updatedBy], ['2031-01-01', 3, 'config.env']);
+    assert.equal(calls.messages.filter(msg => /were copied from config.env/.test(msg)).length, 1);
 });
