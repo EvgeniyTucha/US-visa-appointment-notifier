@@ -101,25 +101,36 @@ const getMainPageDetails = async (page) => {
     return parsedDate;
 }
 
-async function postRequestForReschedule(page, formData) {
-    return page.evaluate(async (formData) => {
-        const form = document.createElement('form');
-        form.method = 'POST';
+async function postRequestForReschedule(page, action, formData) {
+    return page.evaluate(async (action, formData) => {
+        const body = new FormData();
+        for (const key in formData) body.append(key, formData[key]);
+        // Plain object: a fetch Response does not survive page.evaluate.
+        const response = await fetch(action, {method: 'POST', body});
+        return {status: response.status, ok: response.ok, redirected: response.redirected, url: response.url};
+    }, action, formData);
+}
 
-        for (const key in formData) {
-            const input = document.createElement('input');
-            input.type = 'hidden';
-            input.name = key;
-            input.value = formData[key];
-            form.appendChild(input);
-        }
+// The portal puts a "Scheduling Limit Warning" page in front of the reschedule
+// form; its Continue button is a GET with confirmed_limit_message=1.
+const CONFIRMED_APPOINTMENTS_URL = () => `${siteInfo.APPOINTMENTS_URL}?confirmed_limit_message=1&commit=Continue`;
 
-        document.body.appendChild(form);
-        return fetch(form.action, {
-            method: 'POST',
-            body: new FormData(form),
+async function openRescheduleForm(page) {
+    // Drop the JSON/XHR headers left by the date lookups: these are HTML pages.
+    await page.setExtraHTTPHeaders({});
+    await page.goto(siteInfo.APPOINTMENTS_URL);
+    let form = await page.$('form#appointment-form');
+    if (!form) {
+        const remaining = await page.evaluate(() => {
+            const match = document.body.innerText.match(/You have (\d+) remaining attempt/);
+            return match ? Number(match[1]) : null;
         });
-    }, formData);
+        logStep(`Scheduling Limit Warning shown, remaining attempts: ${remaining}`);
+        await page.goto(CONFIRMED_APPOINTMENTS_URL());
+        form = await page.$('form#appointment-form');
+    }
+    if (!form) throw new ApplicationError('Reschedule form not found after the Scheduling Limit Warning');
+    return form;
 }
 
 async function reschedule(page, earliestDateAvailable, appointment_time, facility_id) {
@@ -128,19 +139,21 @@ async function reschedule(page, earliestDateAvailable, appointment_time, facilit
     const dateAsStr = format(earliestDateAvailable, dateFormat);
     logStep(`Starting Reschedule for the (${dateAsStr} ${appointment_time})`);
     try {
-        await page.goto(siteInfo.APPOINTMENTS_URL);
+        const form = await openRescheduleForm(page);
+        const read = name => form.$eval(`input[name="${name}"]`, el => el.value);
+        const action = await form.evaluate(el => el.action);
 
         const formData = {
-            "utf8": "✓",
-            "authenticity_token": await page.$eval('input[name="authenticity_token"]', el => el.value),
-            "confirmed_limit_message": await page.$eval('input[name="confirmed_limit_message"]', el => el.value),
-            "use_consulate_appointment_capacity": await page.$eval('input[name="use_consulate_appointment_capacity"]', el => el.value),
+            "authenticity_token": await read('authenticity_token'),
+            "confirmed_limit_message": await read('confirmed_limit_message'),
+            "use_consulate_appointment_capacity": await read('use_consulate_appointment_capacity'),
             "appointments[consulate_appointment][facility_id]": facility_id,
             "appointments[consulate_appointment][date]": dateAsStr,
             "appointments[consulate_appointment][time]": appointment_time,
+            "commit": "Reschedule",
         };
 
-        const response = await postRequestForReschedule(page, formData);
+        const response = await postRequestForReschedule(page, action, formData);
 
         const bookedDate = await getMainPageDetails(page);
         const bookedDateStr = format(bookedDate, dateFormat)
@@ -150,10 +163,10 @@ async function reschedule(page, earliestDateAvailable, appointment_time, facilit
             await sendTelegramNotification(msg);
             await sendTelegramScreenshotSecure(page, `reschedule_successful_${formattedNowDate}`);
         } else {
-            const msg = `Reschedule Failed. ${dateAsStr} ${appointment_time}. Status: ${response.status}`;
+            const msg = `Reschedule Failed. ${dateAsStr} ${appointment_time}. Status: ${response && response.status}`;
             await sendTelegramNotification(msg);
             await sendTelegramScreenshotSecure(page, `reschedule_failed_${formattedNowDate}`);
-            logStep(`Response for reschedule failed ${response}`)
+            logStep(`Response for reschedule failed ${JSON.stringify(response)}`)
         }
     } catch (error) {
         console.error('Error during reschedule:', error);
@@ -204,7 +217,7 @@ const checkForAvailableTimes = async (page, earliestDateStr) => {
 
     const parsedBody = safeJsonParse(bodyText);
     const availableTimes = parsedBody.available_times;
-    if (availableTimes.length > 0 && availableTimes[0] == null) {
+    if (!Array.isArray(availableTimes) || availableTimes.length === 0 || availableTimes[0] == null) {
         logStep(`NO available times for the date : ${earliestDateStr} response : ${JSON.stringify(parsedBody)}`);
         return;
     }
@@ -297,7 +310,7 @@ function getAvailableTimesUrl(availableDate) {
     return siteInfo.AVAILABLE_TIMES_URL + `?date=${availableDate}&appointments[expedite]=false`
 }
 
-(async () => {
+if (require.main === module) (async () => {
     try {
         while (true) {
             try {
@@ -325,7 +338,7 @@ function addDays(theDate, days) {
 }
 
 // Schedule the function to run daily at 00:01 (1 minute past midnight)
-cron.schedule('1 0 * * *', () => {
+if (require.main === module) cron.schedule('1 0 * * *', () => {
     logStep('Running scheduled task for daily closest dates');
     getClosestDates().then(result => {
         console.log(result);
@@ -335,7 +348,7 @@ cron.schedule('1 0 * * *', () => {
 });
 
 // Schedule the function to run daily at 00:02 (2 minutes past midnight)
-cron.schedule('2 0 * * *', () => {
+if (require.main === module) cron.schedule('2 0 * * *', () => {
     logStep('Running scheduled task log analyzer');
     logAnalyzer().then(result => {
         console.log(result);
@@ -365,3 +378,5 @@ function safeJsonParse(jsonString) {
         throw new ApplicationError("JSON Parsing Error");
     }
 }
+
+module.exports = {reschedule};
